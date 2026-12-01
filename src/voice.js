@@ -60,8 +60,10 @@ export async function clearVoiceCache() {
   const d = await db(); if (!d) return;
   try { d.transaction(STORE, "readwrite").objectStore(STORE).clear(); } catch { /* nada */ }
 }
-let lastAIError = null;
+let lastAIError = null, lastAIErrorAt = 0;
 export const lastVoiceError = () => lastAIError;
+// Se o limite gratuito da voz com IA acabou, usa a voz do celular por 10 minutos (sem esperar o erro de novo).
+const aiVoiceResting = () => lastAIError && ["rate_limited", "no_quota"].includes(lastAIError.code) && Date.now() - lastAIErrorAt < 10 * 60e3;
 async function aiBlob(text, lang) {
   const key = `${cfg.aiProvider}|${cfg.aiVoice}|${lang.slice(0, 2)}|${text}`;
   const hit = await cacheGet(key);
@@ -97,8 +99,8 @@ function prepare(text, lang, rate) {
     const src = `audio/${cfg.packVoice}/${voiceHash(text)}.ogg`;
     return async () => playSrc(src, rate);
   }
-  if (usingAIVoice()) {
-    const blobP = aiBlob(text, lang).catch((e) => { lastAIError = e; return null; });
+  if (usingAIVoice() && !aiVoiceResting()) {
+    const blobP = aiBlob(text, lang).catch((e) => { lastAIError = e; lastAIErrorAt = Date.now(); return null; });
     return async () => {
       const blob = await blobP;
       if (blob) {

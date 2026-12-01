@@ -25,8 +25,8 @@ Feito com **HTML, CSS e JavaScript puro**, empacotado como **app Android** com [
 | Recurso | Detalhes |
 |---|---|
 | 📚 **Trilha A1 → C1** | 38 lições com teoria, exemplos com áudio, erros comuns de brasileiros e 134 exercícios |
-| 📞 **Chamada de vídeo com IA** | Fale em voz alta com o professor: ele responde falando, o app escuta você automaticamente, e aparecem legenda, tradução e correções. Sua câmera é opcional |
-| 👩‍🏫 **6 professores** | Liz, Sofia, Aisha, Mike, James e Carlos, com rosto animado (pisca, fala, balança a cabeça) e voz combinando. Também dá para usar uma foto |
+| 📞 **Chamada de vídeo com IA** | Fale em voz alta com o professor: o app espera você terminar a frase (mesmo com pausas), ele responde falando e corrige. Toque no rosto para falar ou interromper, e use **Repetir**, **Mais devagar**, **Não entendi** e **Me ajuda**. Sua câmera é opcional |
+| 👩‍🏫 **6 professores** | Liz, Sofia, Aisha, Mike, James e Carlos, com voz combinando. Com uma chave do Gemini, o app cria um **rosto realista** de cada um (normal, falando e sorrindo): o rosto mexe a boca quando fala, acena quando ouve e sorri quando você acerta. Também dá para usar uma foto |
 | 🔊 **Vozes naturais** | 4 vozes embutidas (Emma, Amy, Ryan e Joe) geradas com o Piper, que funcionam **offline e grátis**, e 16 vozes com IA (Gemini e OpenAI) para as respostas da conversa |
 | 🎬 **Vídeo-aulas** | O professor escolhido explica cada lição com voz e legenda, em português e inglês |
 | ✨ **Aula sob medida** | A IA cria uma aula narrada + quiz sobre qualquer tema ("pedir comida no drive-thru") |
@@ -43,7 +43,7 @@ Feito com **HTML, CSS e JavaScript puro**, empacotado como **app Android** com [
 A IA é **sua**: você cola uma chave de API em **Ajustes**, e ela fica salva **só no seu aparelho**.
 
 - **Claude (Anthropic):** melhor qualidade. É pago por uso: uma conversa de prática custa centavos. Crie a chave em `console.anthropic.com`. O app usa o **SDK oficial** (`@anthropic-ai/sdk`), com o Claude Opus 5.5 ou o Claude Haiku 5.5 (mais econômico).
-- **Gemini (Google):** tem **faixa gratuita**. Crie a chave em `aistudio.google.com`.
+- **Gemini (Google):** tem **faixa gratuita**. Crie a chave em `aistudio.google.com`. O app consulta quais modelos a sua chave pode usar e troca de modelo sozinho quando o Google tira um do ar.
 
 Sem chave, a trilha, as vídeo-aulas, as gírias, os flashcards e o treino funcionam normalmente, inclusive **sem internet**.
 

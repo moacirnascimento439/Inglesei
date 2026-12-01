@@ -5,16 +5,17 @@ import { REGISTERS, SLANG_CATS, SLANG, PHRASAL, IDIOMS } from "./content/express
 import { SCENARIOS, SCENARIO_GROUPS, CONV_LEVELS, WRITING_TOPICS, MOTIVATION, REMINDER_LINES, PACK_VOICES } from "./content/scenarios.js";
 import { SLANG_EMOJI, PHRASAL_EMOJI, IDIOM_EMOJI } from "./content/emojis.js";
 import {
-  isNative, listEnglishVoices, canListen, listen, openCamera,
+  isNative, listEnglishVoices, canListen, listen, listenTurn as listenSpeech, openCamera,
   remindersSupported, notificationStatus, requestNotificationPermission, openExactAlarmSettings,
   scheduleReminders, upcomingReminders, testReminder, onReminderOpened,
 } from "./platform.js";
-import { setAIConfig, aiReady, aiName, aiText, aiJSON, aiErrorText, testAI, CLAUDE_MODELS, GEMINI_DEFAULT_MODEL,
+import { setAIConfig, aiReady, aiName, aiText, aiJSON, aiErrorText, testAI, CLAUDE_MODELS, GEMINI_DEFAULT_MODEL, setModelChangeHandler, geminiReady,
   AI_VOICES, aiSpeech, aiSpeechReady, GEMINI_TTS_DEFAULT, OPENAI_TTS_DEFAULT } from "./ai.js";
 import { setVoiceConfig, loadPack, packVoices, hasPack, canSpeak, speak, stopSpeaking, onSpeakingChange, playClip,
   reminderClipUrl, usingAIVoice, lastVoiceError, clearVoiceCache } from "./voice.js";
 import { lessonToSlides, aiLessonToSlides, createPlayer } from "./tutor.js";
 import { AVATARS, avatarById, avatarSVG, photoAvatarHTML, tutorRef, tutorTitle } from "./avatars.js";
+import { loadFaces, faceSet, hasFace, createFace, removeFace, saveFace, photoFromFile, realFaceHTML, FACE_PROMPTS } from "./faces.js";
 
 // ---------- Utilidades ----------
 /** Troca o conteúdo de um elemento ignorando itens vazios (null/false), que senão viram o texto "null". */
@@ -85,7 +86,11 @@ const defaultSettings = () => ({
   // Novidades: tema, professor(a), vozes naturais
   palette: "vibrante", themeMode: "auto", avatar: "liz", photo: null, photoName: "", photoGender: "f",
   packVoice: "emma", aiVoiceProvider: "off", aiVoice: "Kore", openaiKey: "", geminiTtsModel: "", openaiTtsModel: "",
+  // Rostos realistas e tempo que o app espera você terminar de falar
+  realFaces: true, pause: "normal",
 });
+const PAUSES = { curta: 1500, normal: 2500, longa: 4000 };
+const pauseMs = () => PAUSES[S.pause] || PAUSES.normal;
 let S = { ...defaultSettings(), ...(readJSON(S_KEY) || {}) };
 if (S.voice && !S.deviceVoice) { S.deviceVoice = S.voice; delete S.voice; } // versão anterior
 function applySettings() {
@@ -105,6 +110,8 @@ function tutor() {
   return avatarById(S.avatar);
 }
 function faceHTML(size, t = tutor()) {
+  const real = S.realFaces !== false ? faceSet(t.id) : null;
+  if (real) return realFaceHTML(real, size, t.name);
   return t.photo ? photoAvatarHTML(t.photo, size, t.name) : avatarSVG(t, size);
 }
 /** Elemento com o rosto do professor que "fala" (anima) enquanto há áudio tocando. */
@@ -679,11 +686,16 @@ function meMsg(text) {
   m._fb = f;
   return m;
 }
+/** Correção da IA com **negrito** e *itálico* (sem mostrar os asteriscos). */
+function fbNodes(text) {
+  return String(text).split(/(\*\*[^*]+\*\*|\*[^*\s][^*]*\*)/).filter(Boolean).map((part) =>
+    part.startsWith("**") ? el("b", {}, part.slice(2, -2)) : part.startsWith("*") && part.length > 2 ? el("i", {}, part.slice(1, -1)) : part);
+}
 function showFb(m, text) {
   if (!text || text === "-") { m._fb.hidden = true; return; }
   m._fb.hidden = false;
   m._fb.classList.toggle("perfect", /^perfeito!?$/i.test(text.trim()));
-  m._fb.textContent = text;
+  put(m._fb, ...fbNodes(text));
 }
 function resetConv() {
   if (conv.ctl) conv.ctl.abort();
@@ -781,15 +793,19 @@ function renderConversa() {
   const mic = el("button", { class: "icon-btn mic", type: "button", "aria-label": "Falar em inglês", title: "Falar em inglês", hidden: true }, icon("mic"));
   canListen().then((ok) => (mic.hidden = !ok));
   mic.addEventListener("click", async () => {
-    if (conv.mic) { conv.mic.stop(); return; }
+    if (conv.mic) { conv.mic.stop(); return; } // tocar de novo = "terminei de falar"
     await stopSpeaking();
     mic.classList.add("listening");
-    conv.mic = await listen({
+    mic.setAttribute("aria-label", "Terminei de falar");
+    partial.textContent = "Ouvindo... fale com calma. Toque no microfone de novo quando terminar.";
+    conv.mic = await listenSpeech({
+      pauseMs: pauseMs(),
       onPartial: (t) => (partial.textContent = t),
       onEnd: (t, err) => {
         conv.mic = null; mic.classList.remove("listening"); partial.textContent = "";
+        mic.setAttribute("aria-label", "Falar em inglês");
         if (err === "not_granted") { toast("Permita o uso do microfone para falar com a IA."); return; }
-        if (!t) return;
+        if (!t) { toast("Não ouvi nada. Toque no microfone e fale perto do celular."); return; }
         if (S.voiceMode) sendConv(t);
         else { input.value = (input.value + " " + t).trim(); input.dispatchEvent(new Event("input")); }
       },
@@ -1300,13 +1316,38 @@ function matchVoicesTo(a) {
   if (S.aiVoiceProvider === "gemini") S.aiVoice = a.gemini;
   if (S.aiVoiceProvider === "openai") S.aiVoice = a.openai;
 }
+function faceErrorText(e) {
+  if (e && e.code === "no_quota") return "O plano gratuito do Gemini não deixa criar imagens pela chave (limite 0). Sem problema: crie a foto de graça no app do Gemini (passo a passo abaixo) e envie aqui.";
+  if (e && e.code === "no_key") return "Cole uma chave do Gemini em Ajustes para criar o rosto com IA, ou envie uma foto (passo a passo abaixo).";
+  return aiErrorText(e);
+}
+/** Tela para tocar no meio da boca de uma foto (para animar a fala). */
+function mouthPicker(src, onDone, onCancel) {
+  let pt = null;
+  const dot = el("span", { class: "dot", hidden: true });
+  const box = el("div", { class: "mouth-pick", role: "button", tabindex: "0", "aria-label": "Toque no meio da boca" }, el("img", { src, alt: "" }), dot);
+  const ok = el("button", { class: "btn primary", type: "button", disabled: true }, "Confirmar");
+  box.addEventListener("click", (e) => {
+    const r = box.getBoundingClientRect();
+    pt = { x: Math.min(.95, Math.max(.05, (e.clientX - r.left) / r.width)), y: Math.min(.92, Math.max(.2, (e.clientY - r.top) / r.height)) };
+    dot.hidden = false; dot.style.left = `${pt.x * 100}%`; dot.style.top = `${pt.y * 100}%`;
+    ok.disabled = false;
+  });
+  ok.addEventListener("click", () => pt && onDone(pt));
+  return el("div", { class: "stack" },
+    el("p", {}, el("b", {}, "Toque no meio da boca"), " (entre os lábios). Assim o app sabe onde mexer quando o professor falar."),
+    box,
+    el("div", { class: "row" }, ok, onCancel ? el("button", { class: "btn ghost", type: "button", onclick: onCancel }, "Cancelar") : null));
+}
 function renderProfessores() {
   const v = $("#view-professores");
   const grid = el("div", { class: "tutor-grid" });
+  const realCard = el("section", { class: "card stack", id: "rosto-realista" });
   const draw = () => {
     put(grid, ...AVATARS.map((a) => {
+      const real = S.realFaces !== false ? faceSet(a.id) : null;
       const card = el("button", { type: "button", class: "tutor-card", "aria-pressed": String(S.avatar === a.id) },
-        el("div", { class: "tutor-card-face", html: avatarSVG(a, 112) }),
+        el("div", { class: "tutor-card-face", html: real ? realFaceHTML(real, 112, a.name) : avatarSVG(a, 112) }),
         el("b", {}, a.name), el("span", { class: "muted small" }, `${a.g === "f" ? "Professora" : "Professor"} · ${a.from}`));
       card.addEventListener("click", () => {
         S.avatar = a.id; matchVoicesTo(a); saveSettings(); draw();
@@ -1316,28 +1357,91 @@ function renderProfessores() {
       });
       return card;
     }));
+    drawReal();
   };
+  // ----- Rosto realista de cada professor -----
+  let busy = false;
+  function drawReal(picking) {
+    const a = S.avatar === "foto" ? null : avatarById(S.avatar);
+    if (!a) {
+      put(realCard, el("h2", {}, "Rosto realista"), el("p", { class: "muted small" }, "Você está usando uma foto própria (veja \"Usar uma foto\" abaixo)."));
+      return;
+    }
+    const set = faceSet(a.id);
+    const status = el("div", { class: "stack small-gap", "aria-live": "polite" });
+    if (picking) {
+      put(realCard, el("h2", {}, `Rosto de ${a.name}`), mouthPicker(picking, async (mouth) => {
+        await saveFace(a.id, { base: picking, mouth });
+        S.realFaces = true; saveSettings(); draw();
+        toast(`Pronto! ${a.name} agora tem rosto realista.`);
+      }, () => drawReal()));
+      return;
+    }
+    const useReal = el("button", { class: "chip", type: "button", "aria-pressed": String(S.realFaces !== false) }, "Usar rostos realistas");
+    useReal.addEventListener("click", () => { S.realFaces = S.realFaces === false; saveSettings(); draw(); });
+    const file = el("input", { type: "file", accept: "image/*", id: "real-file", hidden: true });
+    file.addEventListener("change", async () => {
+      const f = file.files && file.files[0];
+      if (!f) return;
+      try { drawReal(await photoFromFile(f)); } catch { toast("Não consegui abrir essa imagem."); }
+    });
+    const upload = el("button", { class: "btn primary", type: "button", onclick: () => file.click() }, `📷 Enviar foto realista de ${a.name}`);
+    const make = el("button", { class: "btn", type: "button", disabled: busy }, "✨ Criar com a IA do Gemini");
+    make.addEventListener("click", async () => {
+      if (!geminiReady()) { put(status, el("p", { class: "note warn" }, faceErrorText({ code: "no_key" }))); return; }
+      busy = true; make.disabled = true;
+      try {
+        const made = await createFace(a.id, { look: a.look, onStep: (n, total, msg) => put(status, el("span", { class: "thinking" }, `${msg} (${n} de ${total})`)) });
+        busy = false;
+        if (!made.talk) { drawReal(made.base); return; } // sem as expressões: toca na boca para animar
+        S.realFaces = true; saveSettings(); draw();
+        toast(`Rosto de ${a.name} pronto!`);
+      } catch (e) {
+        busy = false; make.disabled = false;
+        put(status, el("p", { class: "note warn" }, faceErrorText(e)));
+        guide.open = true;
+      }
+    });
+    const prompt = FACE_PROMPTS.base(a.look);
+    const copy = el("button", { class: "btn small", type: "button", onclick: async () => {
+      try { await navigator.clipboard.writeText(prompt); toast("Pedido copiado. Cole no app do Gemini."); } catch { toast("Selecione e copie o texto do pedido"); }
+    } }, "Copiar pedido");
+    const guide = el("details", { open: !set },
+      el("summary", {}, "Como conseguir uma foto realista de graça"),
+      el("ol", { class: "howto" },
+        el("li", {}, "Toque em ", el("b", {}, "Copiar pedido"), "."),
+        el("li", {}, "Abra o app ", el("b", {}, "Gemini"), " (ou gemini.google.com), cole o pedido e envie. Ele cria a foto de graça."),
+        el("li", {}, "Toque na foto e salve no celular."),
+        el("li", {}, "Volte aqui, toque em ", el("b", {}, `Enviar foto realista de ${a.name}`), " e depois toque na boca da foto.")),
+      el("p", { class: "prompt-box" }, prompt), copy);
+    const test = el("div", { class: "real-test", html: set ? realFaceHTML(set, 140, a.name) : avatarSVG(a, 140) });
+    put(realCard,
+      el("div", { class: "row spread" }, el("h2", {}, `Rosto realista de ${a.name}`), set ? useReal : null),
+      el("p", { class: "muted small" }, "Com uma foto realista, o rosto mexe a boca quando fala, acena enquanto ouve você e sorri quando você acerta. A foto fica salva só neste celular."),
+      el("div", { class: "real-row" }, test, el("div", { class: "stack" },
+        set ? el("button", { class: "btn small", type: "button", onclick: () => { test.classList.add("talking"); say(MOTIVATION[9][0]).finally(() => test.classList.remove("talking")); } }, "▶ Ver falando") : null,
+        set && !set.talk ? el("button", { class: "btn small ghost", type: "button", onclick: () => drawReal(set.base) }, "Ajustar a boca") : null,
+        set ? el("button", { class: "btn small ghost", type: "button", onclick: async () => { await removeFace(a.id); draw(); toast("Voltamos ao desenho"); } }, "Voltar ao desenho") : null)),
+      el("div", { class: "row" }, upload, make, file),
+      status,
+      guide);
+  }
   draw();
-  // Foto própria
+  // ----- Foto própria -----
   const nameIn = el("input", { type: "text", id: "photo-name", value: S.photoName || "", placeholder: "Nome do professor(a)", "aria-label": "Nome" });
   const genderSel = el("select", { id: "photo-gender", "aria-label": "Voz" }, el("option", { value: "f", selected: S.photoGender !== "m" }, "Voz de mulher"), el("option", { value: "m", selected: S.photoGender === "m" }, "Voz de homem"));
   const preview = el("div", { class: "photo-preview", html: S.photo ? photoAvatarHTML(S.photo, 96, S.photoName) : "" });
   const file = el("input", { type: "file", accept: "image/*", id: "photo-file", "aria-label": "Escolher foto" });
-  file.addEventListener("change", () => {
+  const photoArea = el("div");
+  file.addEventListener("change", async () => {
     const f = file.files && file.files[0];
     if (!f) return;
-    const img = new Image();
-    img.onload = () => {
-      const c = document.createElement("canvas");
-      const side = Math.min(img.width, img.height);
-      c.width = c.height = 320;
-      c.getContext("2d").drawImage(img, (img.width - side) / 2, (img.height - side) / 3, side, side, 0, 0, 320, 320);
-      S.photo = c.toDataURL("image/jpeg", 0.85);
-      URL.revokeObjectURL(img.src);
+    try {
+      S.photo = await photoFromFile(f);
+      removeFace("foto"); // a foto mudou: a posição da boca antiga não serve mais
       preview.innerHTML = photoAvatarHTML(S.photo, 96, nameIn.value);
       toast("Foto carregada. Toque em Usar esta foto.");
-    };
-    img.src = URL.createObjectURL(f);
+    } catch { toast("Não consegui abrir essa imagem."); }
   });
   const usePhoto = el("button", { class: "btn primary", type: "button" }, "Usar esta foto");
   usePhoto.addEventListener("click", () => {
@@ -1348,16 +1452,23 @@ function renderProfessores() {
     const base = AVATARS.find((a) => a.g === S.photoGender);
     matchVoicesTo(base);
     saveSettings(); draw();
+    // Toque na boca para a foto "falar"
+    put(photoArea, mouthPicker(S.photo, async (mouth) => {
+      await saveFace("foto", { base: S.photo, mouth });
+      put(photoArea, el("p", { class: "note ok" }, `Pronto! ${S.photoName} agora mexe a boca quando fala.`));
+    }, () => put(photoArea)));
     toast(`${S.photoName} agora é seu professor(a)!`);
   });
   put(v,
     el("header", { class: "hello" }, el("span", { class: "eyebrow" }, "Quem vai te ensinar"), el("h1", {}, "Escolha seu professor(a)"),
       el("p", { class: "muted" }, "Cada professor tem uma voz natural combinando. Ele aparece nas vídeo-aulas, na conversa e na chamada de vídeo. Toque para ouvir.")),
     grid,
+    realCard,
     el("section", { class: "card stack" },
       el("h2", {}, "Usar uma foto"),
-      el("p", { class: "muted small" }, "Quer um rosto fotográfico? Escolha uma foto (pode ser uma imagem criada por IA) e ela vira seu professor. A foto fica salva só neste celular."),
-      el("div", { class: "photo-row" }, preview, el("div", { class: "stack" }, file, nameIn, genderSel, usePhoto))),
+      el("p", { class: "muted small" }, "Escolha qualquer foto (pode ser uma imagem criada por IA), dê um nome e ela vira seu professor. Depois toque na boca da foto para ela falar. Tudo fica salvo só neste celular."),
+      el("div", { class: "photo-row" }, preview, el("div", { class: "stack" }, file, nameIn, genderSel, usePhoto)),
+      photoArea),
   );
 }
 
@@ -1462,7 +1573,7 @@ function renderVozes() {
 const call = { scen: SCENARIOS.find((s) => s.id === "free"), level: "mid", captions: true, translate: false, camera: false, active: null };
 function callSystem() {
   return `You are on a live video call helping a Brazilian learner practice SPOKEN American English. You are ${tutor().name}, ${tutor().g === "f" ? "a woman" : "a man"} from the U.S.
-Role-play: ${call.scen.role}.
+Role-play: ${call.scen.role.replace(/\bSam\b/g, tutor().name)}.
 Learner level: ${CONV_LEVELS[call.level].txt}.
 Rules:
 - This is spoken conversation: reply with 1 or 2 short, natural sentences, the way people really talk, and usually end with a question.
@@ -1473,6 +1584,15 @@ Output format, exactly:
 FEEDBACK: <one line in Portuguese>
 ===
 <your spoken reply in English>`;
+}
+/** Quanto tempo de silêncio o app espera antes de achar que você terminou de falar. */
+function pauseSelect(id) {
+  const sel = el("select", { id, "aria-label": "Tempo para você pensar" },
+    el("option", { value: "curta", selected: S.pause === "curta" }, "Curto: respondo rápido"),
+    el("option", { value: "normal", selected: !PAUSES[S.pause] || S.pause === "normal" }, "Normal"),
+    el("option", { value: "longa", selected: S.pause === "longa" }, "Longo: falo devagar e faço pausas"));
+  sel.addEventListener("change", () => { S.pause = sel.value; saveSettings(); });
+  return sel;
 }
 function renderChamada() {
   const v = $("#view-chamada");
@@ -1486,6 +1606,7 @@ function renderChamada() {
   scenSel.addEventListener("change", () => { call.scen = SCENARIOS.find((s) => s.id === scenSel.value); });
   const levelSel = el("select", { id: "call-level", "aria-label": "Seu nível" }, ...Object.entries(CONV_LEVELS).map(([k, o]) => el("option", { value: k, selected: k === call.level }, o.label)));
   levelSel.addEventListener("change", () => { call.level = levelSel.value; });
+  const pauseSel = pauseSelect("call-pause");
   const toggle = (key, label) => {
     const b = el("button", { class: "chip", type: "button", "aria-pressed": String(call[key]) }, label);
     b.addEventListener("click", () => { call[key] = !call[key]; b.setAttribute("aria-pressed", String(call[key])); });
@@ -1501,7 +1622,9 @@ function renderChamada() {
         el("div", { class: "row spread" }, el("h2", {}, tutorTitle(t)), el("a", { class: "chip", href: "#professores" }, "Trocar")),
         el("label", { class: "stack small-gap" }, el("span", { class: "eyebrow" }, "Situação"), scenSel),
         el("label", { class: "stack small-gap" }, el("span", { class: "eyebrow" }, "Seu nível"), levelSel),
+        el("label", { class: "stack small-gap" }, el("span", { class: "eyebrow" }, "Tempo para você pensar"), pauseSel),
         el("div", { class: "row" }, toggle("captions", "Legenda"), toggle("translate", "Tradução"), toggle("camera", "Minha câmera")),
+        el("p", { class: "muted small" }, `Na chamada: fale com calma e toque em "Terminei de falar" (ou no rosto) quando acabar. Tocar no rosto enquanto ${t.g === "f" ? "ela" : "ele"} fala interrompe e passa a vez para você.`),
         usingAIVoice() ? null : el("p", { class: "note small" }, "Dica: ative a ", el("a", { href: "#vozes" }, "voz natural com IA"), " para a voz da chamada ficar mais humana."),
         el("button", { class: "btn primary big", type: "button", onclick: startCall }, "📞 Iniciar chamada"))),
     call.last ? callSummary(call.last) : null,
@@ -1516,31 +1639,52 @@ function callSummary(r) {
 }
 async function startCall() {
   const t = tutor();
-  const st = { turns: [{ role: "assistant", content: call.scen.opener }], said: 0, fixes: [], started: Date.now(), ended: false, rec: null, auto: true, stream: null, ctl: null };
+  // No papo livre quem atende é o próprio professor escolhido (e não o "Sam" do cenário).
+  const opener = call.scen.opener.replace(/\bSam\b/g, t.name);
+  const st = { turns: [{ role: "assistant", content: opener }], said: 0, fixes: [], started: Date.now(), ended: false, rec: null, listening: false, speaking: false, lastAI: "", auto: true, stream: null, ctl: null };
   call.active = st;
-  const face = talkingFace(Math.min(240, Math.round(window.innerWidth * 0.55)), "call-face");
+  const face = talkingFace(Math.min(260, Math.round(window.innerWidth * 0.6)), "call-face");
+  face.setAttribute("role", "button");
+  face.setAttribute("tabindex", "0");
+  face.setAttribute("aria-label", `Tocar em ${t.name} para falar`);
   const timer = el("span", { class: "call-timer mono" }, "00:00");
   const stateEl = el("span", { class: "call-state" }, "Conectando...");
   const aiCap = el("p", { class: "call-cap-ai", hidden: !call.captions });
   const ptCap = el("p", { class: "call-cap-pt", hidden: true });
   const meCap = el("p", { class: "call-cap-me" });
   const fbCap = el("p", { class: "call-fb", hidden: true });
+  const hint = el("div", { class: "call-hint", hidden: true });
   const video = el("video", { class: "call-self", autoplay: true, muted: true, playsinline: true, hidden: true });
   const typed = el("input", { type: "text", class: "call-type", placeholder: "Sem microfone? Escreva aqui e aperte Enter", hidden: true, "aria-label": "Sua fala" });
+  const doneBtn = el("button", { class: "btn call-done", type: "button", hidden: true }, "✓ Terminei de falar");
   const micBtn = el("button", { class: "call-btn", type: "button", "aria-label": "Falar" }, icon("mic"));
   const capBtn = el("button", { class: "call-btn", type: "button", "aria-label": "Legenda", "aria-pressed": String(call.captions) }, "CC");
   const camBtn = el("button", { class: "call-btn", type: "button", "aria-label": "Câmera", "aria-pressed": String(call.camera) }, icon("video"));
   const endBtn = el("button", { class: "call-btn end", type: "button", "aria-label": "Encerrar chamada" }, "✕");
+  const react = (label, fn) => el("button", { class: "call-react", type: "button", onclick: fn }, label);
+  const reactions = el("div", { class: "call-reacts", role: "group", "aria-label": `Falar com ${t.name}` },
+    react("🔁 Repetir", () => again(1)),
+    react("🐢 Mais devagar", () => again(0.75)),
+    react("🤔 Não entendi", () => { stopListening(); reply("Sorry, I didn't understand. Can you say that again in simpler words?"); }),
+    react("💡 Me ajuda", () => helpMe()));
   const overlay = el("div", { class: "call", role: "dialog", "aria-label": `Chamada com ${t.name}` },
     el("div", { class: "call-top" }, el("div", {}, el("b", {}, t.name), el("div", { class: "small" }, call.scen.title)), timer),
-    el("div", { class: "call-stage" }, face, stateEl),
-    el("div", { class: "call-caps" }, aiCap, ptCap, meCap, fbCap, typed),
+    el("div", { class: "call-stage" }, face, stateEl, doneBtn),
+    el("div", { class: "call-caps" }, aiCap, ptCap, meCap, fbCap, hint, typed),
     video,
+    reactions,
     el("div", { class: "call-controls" }, micBtn, capBtn, camBtn, endBtn));
   document.body.append(overlay);
   document.body.classList.add("in-call");
   const tick = setInterval(() => { const s = Math.floor((Date.now() - st.started) / 1000); timer.textContent = `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`; }, 1000);
-  const setState = (txt, cls) => { stateEl.textContent = txt; stateEl.className = "call-state " + (cls || ""); };
+  // O rosto reage: ouvindo (inclina e acena), pensando, feliz quando você acerta.
+  const setState = (txt, cls) => {
+    stateEl.textContent = txt; stateEl.className = "call-state " + (cls || "");
+    face.classList.toggle("listening", cls === "listening");
+    face.classList.toggle("thinking", cls === "thinking");
+  };
+  let smileTimer = null;
+  const smile = (ms = 2600) => { face.classList.add("smiling"); clearTimeout(smileTimer); smileTimer = setTimeout(() => face.classList.remove("smiling"), ms); };
   const showAI = async (text) => {
     aiCap.textContent = text; ptCap.hidden = true;
     if (call.translate) {
@@ -1549,33 +1693,71 @@ async function startCall() {
         .then((tr) => { if (aiCap.textContent === text) ptCap.textContent = tr.trim(); }).catch(() => { ptCap.hidden = true; });
     }
   };
-  async function aiSay(text) {
+  async function aiSay(text, rate) {
+    st.lastAI = text;
     await showAI(text);
     setState("Falando...", "speaking");
-    await speak(text);
-    if (!st.ended && st.auto) listenTurn();
-    else if (!st.ended) setState("Toque no microfone para responder");
+    st.speaking = true;
+    await speak(text, rate ? { rate } : {});
+    st.speaking = false;
+    if (st.ended) return;
+    if (st.auto) listenTurn();
+    else setState("Toque no microfone (ou no rosto) para responder");
+  }
+  function stopListening() {
+    if (st.rec) st.rec.cancel();
+    st.rec = null; st.listening = false;
+    micBtn.classList.remove("on"); doneBtn.hidden = true;
+  }
+  async function again(rate) {
+    if (!st.lastAI) return;
+    stopListening();
+    await stopSpeaking();
+    st.auto = true;
+    aiSay(st.lastAI, rate);
+  }
+  async function helpMe() {
+    hint.hidden = false;
+    put(hint, el("span", { class: "thinking" }, "Pensando em respostas..."));
+    const history = st.turns.slice(-6).map((x) => `${x.role === "user" ? "Learner" : "Partner"}: ${x.content}`).join("\n");
+    try {
+      const arr = await aiJSON({ system: "You help a Brazilian learner answer in a spoken English conversation.", effort: "low", maxTokens: 800, messages: [{ role: "user", content: `Learner level: ${CONV_LEVELS[call.level].txt}.
+Conversation so far:
+${history}
+Suggest 2 short, natural replies the learner could SAY next (max 12 words each).
+Reply only with a JSON array: [{"en":"reply in English","pt":"tradução em português"}]` }] });
+      const items = (Array.isArray(arr) ? arr : []).filter((x) => x && typeof x.en === "string").slice(0, 2);
+      if (!items.length) throw { code: "bad_json" };
+      put(hint, el("b", {}, "Você pode dizer:"), ...items.map((x) => el("div", { class: "call-hint-item" }, el("span", {}, x.en), el("small", {}, String(x.pt || "")))));
+    } catch (e) { put(hint, el("span", {}, aiErrorText(e))); }
   }
   async function listenTurn() {
-    if (st.ended || st.rec) return;
-    if (!(await canListen())) { typed.hidden = false; setState("Escreva sua resposta"); return; }
-    setState("Ouvindo... fale agora", "listening");
+    if (st.ended || st.listening) return;
+    st.listening = true;
+    if (!(await canListen())) { st.listening = false; typed.hidden = false; setState("Escreva sua resposta"); return; }
+    setState("Sua vez: fale em inglês", "listening");
     micBtn.classList.add("on");
+    doneBtn.hidden = false;
     meCap.textContent = "";
-    st.rec = await listen({
+    st.rec = await listenSpeech({
+      pauseMs: pauseMs(),
+      idleMs: 9000,
       onPartial: (p) => { meCap.textContent = p; },
       onEnd: (said, err) => {
-        st.rec = null; micBtn.classList.remove("on");
+        st.rec = null; st.listening = false;
+        micBtn.classList.remove("on"); doneBtn.hidden = true;
         if (st.ended) return;
         if (err === "not_granted") { typed.hidden = false; setState("Permita o microfone ou escreva sua resposta"); return; }
-        if (!said.trim()) { st.auto = false; setState("Não ouvi nada. Toque no microfone para falar"); return; }
+        if (!said.trim()) { st.auto = false; setState("Não ouvi nada. Toque no microfone (ou no rosto) para falar"); return; }
         st.auto = true;
         reply(said.trim());
       },
     });
+    if (st.ended) stopListening();
   }
   async function reply(said) {
     meCap.textContent = said;
+    hint.hidden = true;
     st.turns.push({ role: "user", content: said });
     st.said++;
     setState("Pensando...", "thinking");
@@ -1585,9 +1767,10 @@ async function startCall() {
       if (st.ended) return;
       const p = parseReply(full);
       if (p.fb && p.fb !== "-") {
-        fbCap.hidden = false; fbCap.textContent = p.fb;
-        fbCap.classList.toggle("perfect", /^perfeito!?$/i.test(p.fb));
-        if (!/^perfeito!?$/i.test(p.fb)) st.fixes.push({ said, fb: p.fb });
+        const perfect = /^perfeito!?$/i.test(p.fb);
+        fbCap.hidden = false; put(fbCap, ...fbNodes(p.fb));
+        fbCap.classList.toggle("perfect", perfect);
+        if (perfect) smile(); else st.fixes.push({ said, fb: p.fb });
       }
       const text = p.reply || "Sorry, could you say that again?";
       st.turns.push({ role: "assistant", content: text });
@@ -1595,14 +1778,25 @@ async function startCall() {
     } catch (e) {
       if (st.ended || e.code === "cancelled") return;
       st.turns.pop();
+      st.said--;
       setState(aiErrorText(e));
       st.auto = false;
     }
   }
+  // Tocar no rosto: se estiver falando, interrompe e passa a vez para você; se estiver ouvindo, "terminei".
+  const tapFace = async () => {
+    if (st.rec) { st.rec.stop(); return; }
+    st.auto = true;
+    if (st.speaking) { await stopSpeaking(); return; } // aiSay continua e começa a ouvir
+    listenTurn();
+  };
+  face.addEventListener("click", tapFace);
+  face.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); tapFace(); } });
+  doneBtn.addEventListener("click", () => { if (st.rec) st.rec.stop(); });
   micBtn.addEventListener("click", async () => {
     if (st.rec) { st.rec.stop(); return; }
-    await stopSpeaking();
     st.auto = true;
+    if (st.speaking) { await stopSpeaking(); return; }
     listenTurn();
   });
   typed.addEventListener("keydown", (e) => { if (e.key === "Enter" && typed.value.trim()) { const t2 = typed.value.trim(); typed.value = ""; reply(t2); } });
@@ -1616,7 +1810,8 @@ async function startCall() {
   endBtn.addEventListener("click", endCall);
   function endCall() {
     st.ended = true;
-    if (st.rec) st.rec.stop();
+    stopListening();
+    clearTimeout(smileTimer);
     if (st.ctl) st.ctl.abort();
     stopSpeaking(); stopCam(); clearInterval(tick); face._off();
     overlay.remove();
@@ -1632,7 +1827,7 @@ async function startCall() {
   }
   currentCleanup = () => { if (call.active) endCall(); };
   if (call.camera) startCam();
-  setTimeout(() => aiSay(call.scen.opener), 500);
+  setTimeout(() => aiSay(opener), 500);
 }
 
 // ---------- Mais ----------
@@ -1665,8 +1860,20 @@ if (isNative) {
     if (h === "inicio") CapApp.exitApp(); else history.back();
   });
 }
+// O Gemini trocou de modelo sozinho (o antigo saiu do ar): guarda o novo.
+setModelChangeHandler((kind, id) => {
+  if (kind === "text") S.geminiModel = id;
+  if (kind === "tts") S.geminiTtsModel = id;
+  saveSettings();
+});
 route();
 lastView = location.hash.slice(1) || "inicio";
+// Rostos realistas salvos no aparelho: carrega e redesenha a tela atual.
+loadFaces().then(() => {
+  if (call.active || !(AVATARS.some((a) => hasFace(a.id)) || hasFace("foto"))) return;
+  delete $("#view-conversa").dataset.built;
+  route();
+});
 // Vozes naturais embutidas: carrega o índice e renova os lembretes (com a voz escolhida).
 loadPack().then(() => {
   applySettings();

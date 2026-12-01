@@ -88,7 +88,7 @@ mark, .hl { background: linear-gradient(transparent 55%, var(--marker) 55%); col
 
 .main { min-width: 0; padding-block: 28px 64px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
 .wrap { max-width: 980px; margin: 0 auto; display: grid; gap: 22px; }
-.view[hidden] { display: none !important; }
+.view[hidden], .btn[hidden], .call-hint[hidden] { display: none !important; }
 .view { display: grid; gap: 22px; animation: rise .25s ease both; }
 @keyframes rise { from { opacity: .4; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 
@@ -447,6 +447,47 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 @keyframes ring { from { opacity: .9; transform: scale(.96); } to { opacity: 0; transform: scale(1.12); } }
 .face, .chat-face, .call-face, .motiv-face { display: grid; place-items: center; }
 
+/* Rosto realista (3 fotos da mesma pessoa: normal, falando e sorrindo) */
+.real-face { position: relative; border-radius: 50%; overflow: hidden; flex: none; background: var(--avatar-bg, #2d2160);
+  animation: breathe 5s ease-in-out infinite; transform-origin: 50% 80%; }
+.real-face img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+.real-face .rf-smile { z-index: 1; opacity: 0; transition: opacity .35s ease; }
+.real-face .rf-talk { z-index: 2; opacity: 0; }
+.real-face .ring { position: absolute; inset: 0; z-index: 3; border-radius: 50%; border: 4px solid var(--accent); opacity: 0; }
+.talking .real-face { animation: speakmove 2.6s ease-in-out infinite; }
+.talking .real-face.has-talk .rf-talk { animation: lipflap .84s steps(1, end) infinite; }
+.talking .real-face .ring { animation: ring 1.1s ease-out infinite; }
+.smiling .real-face .rf-smile { opacity: 1; }
+.listening .real-face, .listening .photo-avatar { animation: listen 3.2s ease-in-out infinite; }
+.listening .real-face .ring, .listening .photo-avatar .ring { border-color: #22c55e; animation: ring 1.6s ease-out infinite; }
+.thinking .real-face, .thinking .photo-avatar { animation: think 2.4s ease-in-out infinite; }
+.talking .photo-avatar { animation: speakmove 2.6s ease-in-out infinite; }
+@keyframes breathe { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.012) translateY(-1px); } }
+@keyframes speakmove { 0%, 100% { transform: rotate(0) translateY(0); } 25% { transform: rotate(-1.4deg) translateY(-1px); } 60% { transform: rotate(1deg) translateY(1px); } }
+@keyframes lipflap { 0% { opacity: 1; } 16% { opacity: 0; } 28% { opacity: 1; } 50% { opacity: 1; } 60% { opacity: 0; } 72% { opacity: 1; } 86% { opacity: 0; } }
+@keyframes listen { 0%, 100% { transform: rotate(2deg) translateY(0); } 30% { transform: rotate(2.5deg) translateY(3px); } 60% { transform: rotate(1.5deg) translateY(0); } }
+@keyframes think { 0%, 100% { transform: rotate(-2deg); } 50% { transform: rotate(-3.5deg) translateX(-2px); } }
+/* Boca animada numa foto comum: o "queixo" (um recorte da própria foto abaixo da boca) desce e sobe,
+   mostrando uma sombra escura no lugar da boca aberta. --mx/--my = posição da boca (0 a 100%). */
+.real-face .rf-cavity { position: absolute; z-index: 1; left: var(--mx); top: var(--my); width: 13%; height: 5%;
+  transform: translate(-50%, -35%) scaleY(0); border-radius: 50%; background: radial-gradient(ellipse at 50% 40%, #2a0d0d 55%, #5a2222 100%); }
+.real-face .rf-jaw { position: absolute; inset: 0; z-index: 2; clip-path: ellipse(19% 15% at var(--mx) calc(var(--my) + 15%)); }
+.real-face .rf-jaw img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.talking .real-face.has-jaw .rf-jaw { animation: jaw .84s ease-in-out infinite; }
+.talking .real-face.has-jaw .rf-cavity { animation: cavity .84s ease-in-out infinite; }
+@keyframes jaw { 0%, 30%, 62%, 100% { transform: translateY(0); } 14% { transform: translateY(3.2%); } 46% { transform: translateY(2%); } 78% { transform: translateY(3.6%); } }
+@keyframes cavity { 0%, 30%, 62%, 100% { transform: translate(-50%, -35%) scaleY(0); } 14% { transform: translate(-50%, -35%) scaleY(.9); } 46% { transform: translate(-50%, -35%) scaleY(.6); } 78% { transform: translate(-50%, -35%) scaleY(1); } }
+.mouth-pick { position: relative; width: min(280px, 100%); aspect-ratio: 1; border-radius: 16px; overflow: hidden; cursor: crosshair; touch-action: manipulation; }
+.mouth-pick img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.mouth-pick .dot { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; border: 3px solid #fff; background: var(--accent); box-shadow: 0 0 0 2px rgba(0,0,0,.35); }
+.real-preview { display: flex; flex-wrap: wrap; gap: 14px; }
+.real-row { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+.real-test { display: grid; place-items: center; }
+.real-preview figure { margin: 0; display: grid; justify-items: center; gap: 4px; }
+.real-preview figcaption { font-size: .8rem; color: var(--muted); }
+.real-preview .real-face { animation: none; }
+.prompt-box { font-size: .85rem; background: var(--surface-2); padding: 10px 12px; border-radius: 12px; user-select: all; }
+
 /* Professores */
 .tutor-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
 .tutor-card { display: grid; justify-items: center; gap: 4px; padding: 14px 10px; border-radius: 18px; border: 2px solid var(--line); background: var(--surface); text-align: center; }
@@ -511,14 +552,23 @@ input[type="file"] { font-size: .85rem; max-width: 100%; }
 .fix-list { margin: 0; padding-left: 1.1em; display: grid; gap: 8px; }
 body.in-call { overflow: hidden; }
 body.in-call .tabbar { display: none; }
-.call { position: fixed; inset: 0; z-index: 60; display: grid; grid-template-rows: auto minmax(0, 1fr) auto auto; gap: 12px;
+.call { position: fixed; inset: 0; z-index: 60; display: grid; grid-template-rows: auto minmax(0, 1fr) auto auto auto; gap: 12px;
   padding: calc(14px + env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) calc(18px + env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
   background: radial-gradient(circle at 50% 30%, #3a2a7a 0%, #140f2e 70%); color: #fff; animation: rise .3s ease both; }
 .call-top { display: flex; justify-content: space-between; align-items: center; }
 .call-top b { font: 800 1.2rem/1.1 var(--font-display); }
 .call-timer { background: rgba(255,255,255,.12); padding: 6px 12px; border-radius: 999px; font-size: .9rem; }
 .call-stage { display: grid; place-items: center; align-content: center; gap: 14px; min-height: 0; }
-.call-face { filter: drop-shadow(0 20px 40px rgba(0,0,0,.45)); }
+.call-face { filter: drop-shadow(0 20px 40px rgba(0,0,0,.45)); cursor: pointer; border-radius: 50%; }
+.call-face:focus-visible { outline: 3px solid #fff; outline-offset: 6px; }
+.call-done { background: #16a34a; color: #fff; border: 0; font-weight: 800; padding: 12px 22px; border-radius: 999px; font-size: 1rem; }
+.call-reacts { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.call-react { border: 1px solid rgba(255,255,255,.28); background: rgba(255,255,255,.1); color: #fff; border-radius: 999px; padding: 8px 14px; font: 600 .9rem var(--font-body); }
+.call-react:active { background: rgba(255,255,255,.25); }
+.call-hint { background: rgba(255,255,255,.12); border-radius: 12px; padding: 10px 12px; display: grid; gap: 6px; }
+.call-hint-item { display: grid; }
+.call-hint-item span { font-weight: 700; }
+.call-hint-item small { color: rgba(255,255,255,.75); }
 .call-face .avatar { --avatar-bg: #2d2160; }
 .call-state { font-weight: 700; font-size: .95rem; padding: 6px 14px; border-radius: 999px; background: rgba(255,255,255,.12); text-align: center; }
 .call-state.listening { background: #16a34a; animation: pulse 1.4s ease infinite; }
