@@ -467,7 +467,22 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 @keyframes lipflap { 0% { opacity: 1; } 16% { opacity: 0; } 28% { opacity: 1; } 50% { opacity: 1; } 60% { opacity: 0; } 72% { opacity: 1; } 86% { opacity: 0; } }
 @keyframes listen { 0%, 100% { transform: rotate(2deg) translateY(0); } 30% { transform: rotate(2.5deg) translateY(3px); } 60% { transform: rotate(1.5deg) translateY(0); } }
 @keyframes think { 0%, 100% { transform: rotate(-2deg); } 50% { transform: rotate(-3.5deg) translateX(-2px); } }
+/* Boca animada numa foto comum: o "queixo" (um recorte da própria foto abaixo da boca) desce e sobe,
+   mostrando uma sombra escura no lugar da boca aberta. --mx/--my = posição da boca (0 a 100%). */
+.real-face .rf-cavity { position: absolute; z-index: 1; left: var(--mx); top: var(--my); width: 13%; height: 5%;
+  transform: translate(-50%, -35%) scaleY(0); border-radius: 50%; background: radial-gradient(ellipse at 50% 40%, #2a0d0d 55%, #5a2222 100%); }
+.real-face .rf-jaw { position: absolute; inset: 0; z-index: 2; clip-path: ellipse(19% 15% at var(--mx) calc(var(--my) + 15%)); }
+.real-face .rf-jaw img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.talking .real-face.has-jaw .rf-jaw { animation: jaw .84s ease-in-out infinite; }
+.talking .real-face.has-jaw .rf-cavity { animation: cavity .84s ease-in-out infinite; }
+@keyframes jaw { 0%, 30%, 62%, 100% { transform: translateY(0); } 14% { transform: translateY(3.2%); } 46% { transform: translateY(2%); } 78% { transform: translateY(3.6%); } }
+@keyframes cavity { 0%, 30%, 62%, 100% { transform: translate(-50%, -35%) scaleY(0); } 14% { transform: translate(-50%, -35%) scaleY(.9); } 46% { transform: translate(-50%, -35%) scaleY(.6); } 78% { transform: translate(-50%, -35%) scaleY(1); } }
+.mouth-pick { position: relative; width: min(280px, 100%); aspect-ratio: 1; border-radius: 16px; overflow: hidden; cursor: crosshair; touch-action: manipulation; }
+.mouth-pick img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.mouth-pick .dot { position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%; border: 3px solid #fff; background: var(--accent); box-shadow: 0 0 0 2px rgba(0,0,0,.35); }
 .real-preview { display: flex; flex-wrap: wrap; gap: 14px; }
+.real-row { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+.real-test { display: grid; place-items: center; }
 .real-preview figure { margin: 0; display: grid; justify-items: center; gap: 4px; }
 .real-preview figcaption { font-size: .8rem; color: var(--muted); }
 .real-preview .real-face { animation: none; }

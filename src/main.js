@@ -15,7 +15,7 @@ import { setVoiceConfig, loadPack, packVoices, hasPack, canSpeak, speak, stopSpe
   reminderClipUrl, usingAIVoice, lastVoiceError, clearVoiceCache } from "./voice.js";
 import { lessonToSlides, aiLessonToSlides, createPlayer } from "./tutor.js";
 import { AVATARS, avatarById, avatarSVG, photoAvatarHTML, tutorRef, tutorTitle } from "./avatars.js";
-import { loadFaces, faceSet, hasFace, createFace, removeFace, realFaceHTML, FACE_PROMPTS } from "./faces.js";
+import { loadFaces, faceSet, hasFace, createFace, removeFace, saveFace, photoFromFile, realFaceHTML, FACE_PROMPTS } from "./faces.js";
 
 // ---------- Utilidades ----------
 /** Troca o conteúdo de um elemento ignorando itens vazios (null/false), que senão viram o texto "null". */
@@ -686,11 +686,16 @@ function meMsg(text) {
   m._fb = f;
   return m;
 }
+/** Correção da IA com **negrito** e *itálico* (sem mostrar os asteriscos). */
+function fbNodes(text) {
+  return String(text).split(/(\*\*[^*]+\*\*|\*[^*\s][^*]*\*)/).filter(Boolean).map((part) =>
+    part.startsWith("**") ? el("b", {}, part.slice(2, -2)) : part.startsWith("*") && part.length > 2 ? el("i", {}, part.slice(1, -1)) : part);
+}
 function showFb(m, text) {
   if (!text || text === "-") { m._fb.hidden = true; return; }
   m._fb.hidden = false;
   m._fb.classList.toggle("perfect", /^perfeito!?$/i.test(text.trim()));
-  m._fb.textContent = text;
+  put(m._fb, ...fbNodes(text));
 }
 function resetConv() {
   if (conv.ctl) conv.ctl.abort();
@@ -1312,14 +1317,32 @@ function matchVoicesTo(a) {
   if (S.aiVoiceProvider === "openai") S.aiVoice = a.openai;
 }
 function faceErrorText(e) {
-  if (e && e.code === "no_quota") return "Sua chave do Gemini não tem acesso à criação de imagens no plano gratuito (o Google muda isso de tempos em tempos). Veja abaixo como fazer o rosto de graça no app do Gemini.";
-  if (e && e.code === "no_key") return "Cole uma chave do Gemini em Ajustes (é grátis) para criar os rostos.";
+  if (e && e.code === "no_quota") return "O plano gratuito do Gemini não deixa criar imagens pela chave (limite 0). Sem problema: crie a foto de graça no app do Gemini (passo a passo abaixo) e envie aqui.";
+  if (e && e.code === "no_key") return "Cole uma chave do Gemini em Ajustes para criar o rosto com IA, ou envie uma foto (passo a passo abaixo).";
   return aiErrorText(e);
+}
+/** Tela para tocar no meio da boca de uma foto (para animar a fala). */
+function mouthPicker(src, onDone, onCancel) {
+  let pt = null;
+  const dot = el("span", { class: "dot", hidden: true });
+  const box = el("div", { class: "mouth-pick", role: "button", tabindex: "0", "aria-label": "Toque no meio da boca" }, el("img", { src, alt: "" }), dot);
+  const ok = el("button", { class: "btn primary", type: "button", disabled: true }, "Confirmar");
+  box.addEventListener("click", (e) => {
+    const r = box.getBoundingClientRect();
+    pt = { x: Math.min(.95, Math.max(.05, (e.clientX - r.left) / r.width)), y: Math.min(.92, Math.max(.2, (e.clientY - r.top) / r.height)) };
+    dot.hidden = false; dot.style.left = `${pt.x * 100}%`; dot.style.top = `${pt.y * 100}%`;
+    ok.disabled = false;
+  });
+  ok.addEventListener("click", () => pt && onDone(pt));
+  return el("div", { class: "stack" },
+    el("p", {}, el("b", {}, "Toque no meio da boca"), " (entre os lábios). Assim o app sabe onde mexer quando o professor falar."),
+    box,
+    el("div", { class: "row" }, ok, onCancel ? el("button", { class: "btn ghost", type: "button", onclick: onCancel }, "Cancelar") : null));
 }
 function renderProfessores() {
   const v = $("#view-professores");
   const grid = el("div", { class: "tutor-grid" });
-  const realCard = el("section", { class: "card stack" });
+  const realCard = el("section", { class: "card stack", id: "rosto-realista" });
   const draw = () => {
     put(grid, ...AVATARS.map((a) => {
       const real = S.realFaces !== false ? faceSet(a.id) : null;
@@ -1336,78 +1359,89 @@ function renderProfessores() {
     }));
     drawReal();
   };
-  // ----- Rosto realista (criado com IA) -----
-  let busy = null;
-  function drawReal() {
+  // ----- Rosto realista de cada professor -----
+  let busy = false;
+  function drawReal(picking) {
     const a = S.avatar === "foto" ? null : avatarById(S.avatar);
-    const status = el("div", { class: "stack small-gap", "aria-live": "polite" });
-    const useReal = el("button", { class: "chip", type: "button", "aria-pressed": String(S.realFaces !== false) }, "Usar rostos realistas");
-    useReal.addEventListener("click", () => { S.realFaces = S.realFaces === false; saveSettings(); draw(); });
     if (!a) {
-      put(realCard, el("h2", {}, "Rosto realista"), el("p", { class: "muted small" }, "Você está usando uma foto. Para dar vida a ela (boca falando e sorriso), use o botão na seção \"Usar uma foto\"."));
+      put(realCard, el("h2", {}, "Rosto realista"), el("p", { class: "muted small" }, "Você está usando uma foto própria (veja \"Usar uma foto\" abaixo)."));
       return;
     }
     const set = faceSet(a.id);
-    const prompt = FACE_PROMPTS.base(a.look);
-    const make = el("button", { class: "btn primary", type: "button", disabled: !!busy }, set ? `Criar de novo o rosto de ${a.name}` : `✨ Criar rosto realista de ${a.name}`);
-    make.addEventListener("click", async () => {
-      if (!geminiReady()) { put(status, el("p", { class: "note warn" }, faceErrorText({ code: "no_key" })), el("a", { class: "btn small", href: "#ajustes" }, "Abrir Ajustes")); return; }
-      busy = new AbortController();
-      make.disabled = true;
-      try {
-        await createFace(a.id, { look: a.look, signal: busy.signal, onStep: (n, total, msg) => put(status, el("span", { class: "thinking" }, `${msg} (${n} de ${total})`)) });
-        busy = null;
+    const status = el("div", { class: "stack small-gap", "aria-live": "polite" });
+    if (picking) {
+      put(realCard, el("h2", {}, `Rosto de ${a.name}`), mouthPicker(picking, async (mouth) => {
+        await saveFace(a.id, { base: picking, mouth });
         S.realFaces = true; saveSettings(); draw();
-        const done = faceSet(a.id);
-        toast(done && done.partial ? `Rosto de ${a.name} criado (sem as expressões extras)` : `Rosto de ${a.name} pronto!`);
+        toast(`Pronto! ${a.name} agora tem rosto realista.`);
+      }, () => drawReal()));
+      return;
+    }
+    const useReal = el("button", { class: "chip", type: "button", "aria-pressed": String(S.realFaces !== false) }, "Usar rostos realistas");
+    useReal.addEventListener("click", () => { S.realFaces = S.realFaces === false; saveSettings(); draw(); });
+    const file = el("input", { type: "file", accept: "image/*", id: "real-file", hidden: true });
+    file.addEventListener("change", async () => {
+      const f = file.files && file.files[0];
+      if (!f) return;
+      try { drawReal(await photoFromFile(f)); } catch { toast("Não consegui abrir essa imagem."); }
+    });
+    const upload = el("button", { class: "btn primary", type: "button", onclick: () => file.click() }, `📷 Enviar foto realista de ${a.name}`);
+    const make = el("button", { class: "btn", type: "button", disabled: busy }, "✨ Criar com a IA do Gemini");
+    make.addEventListener("click", async () => {
+      if (!geminiReady()) { put(status, el("p", { class: "note warn" }, faceErrorText({ code: "no_key" }))); return; }
+      busy = true; make.disabled = true;
+      try {
+        const made = await createFace(a.id, { look: a.look, onStep: (n, total, msg) => put(status, el("span", { class: "thinking" }, `${msg} (${n} de ${total})`)) });
+        busy = false;
+        if (!made.talk) { drawReal(made.base); return; } // sem as expressões: toca na boca para animar
+        S.realFaces = true; saveSettings(); draw();
+        toast(`Rosto de ${a.name} pronto!`);
       } catch (e) {
-        busy = null; make.disabled = false;
-        if (e.code !== "cancelled") put(status, el("p", { class: "note warn" }, faceErrorText(e)));
+        busy = false; make.disabled = false;
+        put(status, el("p", { class: "note warn" }, faceErrorText(e)));
+        guide.open = true;
       }
     });
-    const remove = set ? el("button", { class: "btn ghost", type: "button", onclick: async () => { await removeFace(a.id); draw(); toast("Voltamos ao desenho"); } }, "Voltar ao desenho") : null;
+    const prompt = FACE_PROMPTS.base(a.look);
     const copy = el("button", { class: "btn small", type: "button", onclick: async () => {
-      try { await navigator.clipboard.writeText(prompt); toast("Pedido copiado"); } catch { toast("Selecione e copie o texto do pedido"); }
+      try { await navigator.clipboard.writeText(prompt); toast("Pedido copiado. Cole no app do Gemini."); } catch { toast("Selecione e copie o texto do pedido"); }
     } }, "Copiar pedido");
+    const guide = el("details", { open: !set },
+      el("summary", {}, "Como conseguir uma foto realista de graça"),
+      el("ol", { class: "howto" },
+        el("li", {}, "Toque em ", el("b", {}, "Copiar pedido"), "."),
+        el("li", {}, "Abra o app ", el("b", {}, "Gemini"), " (ou gemini.google.com), cole o pedido e envie. Ele cria a foto de graça."),
+        el("li", {}, "Toque na foto e salve no celular."),
+        el("li", {}, "Volte aqui, toque em ", el("b", {}, `Enviar foto realista de ${a.name}`), " e depois toque na boca da foto.")),
+      el("p", { class: "prompt-box" }, prompt), copy);
+    const test = el("div", { class: "real-test", html: set ? realFaceHTML(set, 140, a.name) : avatarSVG(a, 140) });
     put(realCard,
-      el("div", { class: "row spread" }, el("h2", {}, "Rosto realista com IA"), useReal),
-      el("p", { class: "muted small" }, `O Gemini cria uma foto realista de ${a.name}, mais duas versões da mesma foto (falando e sorrindo). Na chamada, o rosto mexe a boca enquanto fala, acena enquanto ouve você e sorri quando você acerta. Usa sua chave do Gemini e fica salvo só neste celular.`),
-      set ? el("div", { class: "real-preview" },
-        el("figure", {}, el("div", { html: realFaceHTML({ base: set.base }, 96, a.name) }), el("figcaption", {}, "Normal")),
-        set.talk ? el("figure", {}, el("div", { html: realFaceHTML({ base: set.talk }, 96, a.name) }), el("figcaption", {}, "Falando")) : null,
-        set.smile ? el("figure", {}, el("div", { html: realFaceHTML({ base: set.smile }, 96, a.name) }), el("figcaption", {}, "Sorrindo")) : null) : null,
-      el("div", { class: "row" }, make, remove),
+      el("div", { class: "row spread" }, el("h2", {}, `Rosto realista de ${a.name}`), set ? useReal : null),
+      el("p", { class: "muted small" }, "Com uma foto realista, o rosto mexe a boca quando fala, acena enquanto ouve você e sorri quando você acerta. A foto fica salva só neste celular."),
+      el("div", { class: "real-row" }, test, el("div", { class: "stack" },
+        set ? el("button", { class: "btn small", type: "button", onclick: () => { test.classList.add("talking"); say(MOTIVATION[9][0]).finally(() => test.classList.remove("talking")); } }, "▶ Ver falando") : null,
+        set && !set.talk ? el("button", { class: "btn small ghost", type: "button", onclick: () => drawReal(set.base) }, "Ajustar a boca") : null,
+        set ? el("button", { class: "btn small ghost", type: "button", onclick: async () => { await removeFace(a.id); draw(); toast("Voltamos ao desenho"); } }, "Voltar ao desenho") : null)),
+      el("div", { class: "row" }, upload, make, file),
       status,
-      el("details", {}, el("summary", {}, "Não funcionou? Faça o rosto de graça no app do Gemini"),
-        el("ol", { class: "howto" },
-          el("li", {}, "Abra o app ", el("b", {}, "Gemini"), " (ou gemini.google.com) e peça para criar uma imagem com o pedido abaixo."),
-          el("li", {}, "Salve a imagem no celular."),
-          el("li", {}, "Aqui embaixo, em ", el("b", {}, "Usar uma foto"), ", escolha a imagem e toque em Usar esta foto.")),
-        el("p", { class: "prompt-box" }, prompt), copy));
+      guide);
   }
   draw();
-  // Foto própria
+  // ----- Foto própria -----
   const nameIn = el("input", { type: "text", id: "photo-name", value: S.photoName || "", placeholder: "Nome do professor(a)", "aria-label": "Nome" });
   const genderSel = el("select", { id: "photo-gender", "aria-label": "Voz" }, el("option", { value: "f", selected: S.photoGender !== "m" }, "Voz de mulher"), el("option", { value: "m", selected: S.photoGender === "m" }, "Voz de homem"));
   const preview = el("div", { class: "photo-preview", html: S.photo ? photoAvatarHTML(S.photo, 96, S.photoName) : "" });
   const file = el("input", { type: "file", accept: "image/*", id: "photo-file", "aria-label": "Escolher foto" });
-  const photoStatus = el("div", { "aria-live": "polite" });
-  file.addEventListener("change", () => {
+  const photoArea = el("div");
+  file.addEventListener("change", async () => {
     const f = file.files && file.files[0];
     if (!f) return;
-    const img = new Image();
-    img.onload = () => {
-      const c = document.createElement("canvas");
-      const side = Math.min(img.width, img.height);
-      c.width = c.height = 384;
-      c.getContext("2d").drawImage(img, (img.width - side) / 2, (img.height - side) / 3, side, side, 0, 0, 384, 384);
-      S.photo = c.toDataURL("image/jpeg", 0.86);
-      URL.revokeObjectURL(img.src);
-      removeFace("foto"); // a foto mudou: as expressões antigas não servem mais
+    try {
+      S.photo = await photoFromFile(f);
+      removeFace("foto"); // a foto mudou: a posição da boca antiga não serve mais
       preview.innerHTML = photoAvatarHTML(S.photo, 96, nameIn.value);
       toast("Foto carregada. Toque em Usar esta foto.");
-    };
-    img.src = URL.createObjectURL(f);
+    } catch { toast("Não consegui abrir essa imagem."); }
   });
   const usePhoto = el("button", { class: "btn primary", type: "button" }, "Usar esta foto");
   usePhoto.addEventListener("click", () => {
@@ -1418,20 +1452,12 @@ function renderProfessores() {
     const base = AVATARS.find((a) => a.g === S.photoGender);
     matchVoicesTo(base);
     saveSettings(); draw();
+    // Toque na boca para a foto "falar"
+    put(photoArea, mouthPicker(S.photo, async (mouth) => {
+      await saveFace("foto", { base: S.photo, mouth });
+      put(photoArea, el("p", { class: "note ok" }, `Pronto! ${S.photoName} agora mexe a boca quando fala.`));
+    }, () => put(photoArea)));
     toast(`${S.photoName} agora é seu professor(a)!`);
-  });
-  const animate = el("button", { class: "btn", type: "button" }, "✨ Dar vida à foto (IA)");
-  animate.addEventListener("click", async () => {
-    if (!S.photo) { toast("Escolha uma foto primeiro."); return; }
-    if (!geminiReady()) { put(photoStatus, el("p", { class: "note warn" }, faceErrorText({ code: "no_key" }))); return; }
-    animate.disabled = true;
-    try {
-      const set = await createFace("foto", { base: S.photo, onStep: (n, total, msg) => put(photoStatus, el("span", { class: "thinking" }, `${msg} (${n} de ${total})`)) });
-      if (set.partial) put(photoStatus, el("p", { class: "note warn" }, faceErrorText({ code: set.partial })));
-      else put(photoStatus, el("p", { class: "note ok" }, "Pronto! Agora a foto mexe a boca quando fala e sorri quando você acerta."));
-      if (set.partial) await removeFace("foto");
-    } catch (e) { put(photoStatus, el("p", { class: "note warn" }, faceErrorText(e))); }
-    animate.disabled = false;
   });
   put(v,
     el("header", { class: "hello" }, el("span", { class: "eyebrow" }, "Quem vai te ensinar"), el("h1", {}, "Escolha seu professor(a)"),
@@ -1440,9 +1466,9 @@ function renderProfessores() {
     realCard,
     el("section", { class: "card stack" },
       el("h2", {}, "Usar uma foto"),
-      el("p", { class: "muted small" }, "Escolha uma foto (pode ser uma imagem criada por IA) e ela vira seu professor. Com uma chave do Gemini, o app também cria a boca falando e o sorriso da mesma foto. Tudo fica salvo só neste celular."),
-      el("div", { class: "photo-row" }, preview, el("div", { class: "stack" }, file, nameIn, genderSel, el("div", { class: "row" }, usePhoto, animate))),
-      photoStatus),
+      el("p", { class: "muted small" }, "Escolha qualquer foto (pode ser uma imagem criada por IA), dê um nome e ela vira seu professor. Depois toque na boca da foto para ela falar. Tudo fica salvo só neste celular."),
+      el("div", { class: "photo-row" }, preview, el("div", { class: "stack" }, file, nameIn, genderSel, usePhoto)),
+      photoArea),
   );
 }
 
@@ -1742,7 +1768,7 @@ Reply only with a JSON array: [{"en":"reply in English","pt":"tradução em port
       const p = parseReply(full);
       if (p.fb && p.fb !== "-") {
         const perfect = /^perfeito!?$/i.test(p.fb);
-        fbCap.hidden = false; fbCap.textContent = p.fb;
+        fbCap.hidden = false; put(fbCap, ...fbNodes(p.fb));
         fbCap.classList.toggle("perfect", perfect);
         if (perfect) smile(); else st.fixes.push({ said, fb: p.fb });
       }

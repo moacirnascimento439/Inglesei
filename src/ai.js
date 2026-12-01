@@ -6,7 +6,7 @@ export const CLAUDE_MODELS = [
   { id: "claude-opus-5-5", label: "Claude Opus 5.5 · melhor qualidade" },
   { id: "claude-haiku-5-5", label: "Claude Haiku 5.5 · mais rápido e econômico" },
 ];
-export const GEMINI_DEFAULT_MODEL = "gemini-2.5-flash";
+export const GEMINI_DEFAULT_MODEL = "gemini-flash-latest";
 
 let config = { provider: "claude", claudeKey: "", claudeModel: "claude-opus-5-5", geminiKey: "", geminiModel: GEMINI_DEFAULT_MODEL,
   openaiKey: "", geminiTtsModel: "", openaiTtsModel: "" };
@@ -32,6 +32,7 @@ export function aiErrorText(e) {
     refused: "A IA não respondeu a esse pedido. Tente reformular.",
     not_found: "Modelo não encontrado. Toque em Salvar e testar, em Ajustes, para o app escolher um modelo que funcione.",
     no_quota: "Sua chave não tem acesso a este recurso no plano gratuito do Gemini.",
+    overloaded: "A IA está sobrecarregada ou demorou demais para responder. Tente de novo em alguns segundos.",
     bad_json: "A resposta veio num formato inesperado. Tente de novo.",
     empty: "A IA não gerou resposta. Tente pedir de outro jeito.",
   };
@@ -48,7 +49,7 @@ export function aiErrorText(e) {
 export async function aiText({ system, messages, effort = "low", maxTokens = 2000, onText, signal }) {
   if (!aiReady()) throw new AIError("no_key");
   const text = config.provider === "gemini"
-    ? await geminiText({ system, messages, maxTokens, onText, signal })
+    ? await geminiText({ system, messages, maxTokens, effort, onText, signal })
     : await claudeText({ system, messages, effort, maxTokens, onText, signal });
   if (!text.trim()) throw new AIError("empty");
   return text;
@@ -119,6 +120,7 @@ async function gemError(res) {
   if (res.status === 404) return new AIError("not_found", detail);
   if (res.status === 429) return new AIError(/limit: 0\b/.test(detail) ? "no_quota" : "rate_limited", detail);
   if (res.status === 400) return new AIError(/limit: 0\b|billing/i.test(detail) ? "no_quota" : "bad_request", detail);
+  if (res.status >= 500) return new AIError("overloaded", detail);
   return new AIError("server", detail);
 }
 
@@ -144,8 +146,8 @@ export function pickGeminiModels(ids) {
   return {
     text: flash.includes("gemini-flash-latest") ? "gemini-flash-latest" : best(flash, () => 0) || best(textish, (id) => (/pro/.test(id) ? 0 : 1)),
     lite: lite.includes("gemini-flash-lite-latest") ? "gemini-flash-lite-latest" : best(lite, () => 0),
-    tts: best(gen.filter((id) => /tts/.test(id)), (id) => (/flash/.test(id) ? 1 : 0)),
-    image: best(gen.filter((id) => /image/.test(id) && !/imagen/.test(id)), (id) => (/flash/.test(id) ? 1 : 0)),
+    tts: best(gen.filter((id) => /tts/.test(id)), (id) => (/flash/.test(id) ? 2 : 0) - (/lite/.test(id) ? 1 : 0)),
+    image: best(gen.filter((id) => /image/.test(id) && !/imagen/.test(id)), (id) => (/flash/.test(id) ? 2 : 0) - (/lite/.test(id) ? 1 : 0)),
   };
 }
 /** Pergunta ao Google quais modelos a chave pode usar. Guarda o resultado por 1 dia. */
@@ -176,41 +178,75 @@ export async function geminiCatalog(force = false) {
   return catalog;
 }
 
-/** Faz um pedido ao Gemini e, se o modelo sumiu ou o limite gratuito acabou, tenta outro modelo uma vez. */
-async function geminiFetch(kind, model, makeReq, signal) {
-  const call = async (m) => {
-    const { url, body } = makeReq(m);
-    try { return await fetch(url, { method: "POST", headers: gemHeaders(), body: JSON.stringify(body), signal }); }
-    catch { if (signal && signal.aborted) throw new AIError("cancelled"); throw new AIError("offline"); }
+/**
+ * Faz um pedido ao Gemini com tempo limite e plano B:
+ * - modelo saiu do ar (404) → escolhe outro da lista da chave e guarda a troca;
+ * - modelo sobrecarregado (503), lento demais ou limite por minuto (429) → tenta o modelo econômico;
+ * - configuração de raciocínio não aceita (400) → repete sem ela.
+ * makeReq(modelo, simples) devolve { url, body }; simples = sem thinkingConfig.
+ */
+async function geminiFetch(kind, model, makeReq, signal, { timeoutMs = 25000 } = {}) {
+  const call = async (m, plain) => {
+    const { url, body } = makeReq(m, plain);
+    const ctl = new AbortController();
+    if (signal) { if (signal.aborted) ctl.abort(); else signal.addEventListener("abort", () => ctl.abort(), { once: true }); }
+    let slow = false;
+    const timer = setTimeout(() => { slow = true; ctl.abort(); }, timeoutMs);
+    try { return await fetch(url, { method: "POST", headers: gemHeaders(), body: JSON.stringify(body), signal: ctl.signal }); }
+    catch {
+      if (signal && signal.aborted) throw new AIError("cancelled");
+      if (slow) throw new AIError("overloaded", "timeout");
+      throw new AIError("offline");
+    } finally { clearTimeout(timer); }
   };
-  let res = await call(model);
-  if (res.ok) return res;
-  const err = await gemError(res);
+  const attempt = async (m) => {
+    let res;
+    try { res = await call(m, false); } catch (e) { if (e.code === "overloaded") return { err: e }; throw e; }
+    if (res.ok) return { res };
+    let err = await gemError(res);
+    if (err.code === "bad_request" && /thinking|invalid argument/i.test(err.detail)) {
+      try { res = await call(m, true); } catch (e) { if (e.code === "overloaded") return { err: e }; throw e; }
+      if (res.ok) return { res };
+      err = await gemError(res);
+    }
+    return { err };
+  };
+  const first = await attempt(model);
+  if (first.res) return first.res;
+  const err = first.err;
   let other = null;
-  if (err.code === "not_found" || (kind === "text" && err.code === "rate_limited")) {
+  const busy = ["overloaded", "rate_limited"].includes(err.code);
+  if (err.code === "not_found" || (kind === "text" && busy)) {
     try {
       const cat = await geminiCatalog(err.code === "not_found");
-      other = err.code === "rate_limited" ? cat.lite : cat[kind];
+      other = err.code === "not_found" ? cat[kind] : (model === cat.lite ? cat.text : cat.lite);
     } catch { /* sem lista: mostra o erro original */ }
   }
   if (!other || other === model) throw err;
-  res = await call(other);
-  if (!res.ok) throw await gemError(res);
+  const second = await attempt(other);
+  if (!second.res) throw second.err;
   if (err.code === "not_found") onModelChange?.(kind, other);
-  return res;
+  return second.res;
 }
 
-// Respostas rápidas: no Gemini 2.5 Flash o "raciocínio" pode ser desligado (thinkingBudget 0).
-const noThinking = (model) => (/2\.5-flash/.test(model) ? { thinkingConfig: { thinkingBudget: 0 } } : {});
+// Respostas rápidas: pouco "raciocínio" antes de responder.
+// Gemini 2.5 Flash aceita thinkingBudget 0; os modelos 3.x em diante usam thinkingLevel.
+function thinkingFor(model) {
+  if (/2\.5-flash/.test(model)) return { thinkingConfig: { thinkingBudget: 0 } };
+  if (/gemini-([3-9]|\d\d)|-latest$/.test(model)) return { thinkingConfig: { thinkingLevel: "low" } };
+  return {};
+}
 
-async function geminiText({ system, messages, maxTokens, onText, signal }) {
-  const model = (config.geminiModel || GEMINI_DEFAULT_MODEL).trim();
-  const res = await geminiFetch("text", model, (m) => ({
+async function geminiText({ system, messages, maxTokens, effort, onText, signal }) {
+  let model = (config.geminiModel || GEMINI_DEFAULT_MODEL).trim();
+  // Conversa e chamada (effort "low"): o modelo econômico responde em menos de 1 s e quase nunca fica sobrecarregado.
+  if (effort === "low") { try { const cat = await geminiCatalog(); if (cat.lite) model = cat.lite; } catch { /* usa o principal */ } }
+  const res = await geminiFetch("text", model, (m, plain) => ({
     url: `${GEMINI_API}/models/${encodeURIComponent(m)}:streamGenerateContent?alt=sse`,
     body: {
       systemInstruction: { parts: [{ text: system }] },
       contents: messages.map((x) => ({ role: x.role === "assistant" ? "model" : "user", parts: [{ text: x.content }] })),
-      generationConfig: { maxOutputTokens: Math.max(maxTokens, 8192), ...noThinking(m) },
+      generationConfig: { maxOutputTokens: Math.max(maxTokens, 8192), ...(plain ? {} : thinkingFor(m)) },
     },
   }), signal);
   const reader = res.body.getReader();
@@ -335,10 +371,13 @@ export async function aiSpeech(text, { provider, voice, lang = "en-US", signal }
   const data = await res.json();
   const part = data.candidates?.[0]?.content?.parts?.find((p) => p.inlineData && p.inlineData.data);
   if (!part) throw new AIError("empty");
-  const rate = Number((String(part.inlineData.mimeType).match(/rate=(\d+)/) || [])[1]) || 24000;
+  const mime = String(part.inlineData.mimeType || "");
   const bin = atob(part.inlineData.data);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  // Modelos novos já mandam um WAV pronto; os antigos mandam o som "cru" (PCM) sem cabeçalho.
+  if (/wav|mpeg|mp3|ogg/.test(mime)) return new Blob([bytes], { type: mime });
+  const rate = Number((mime.match(/rate=(\d+)/) || [])[1]) || 24000;
   return pcmToWav(bytes, rate);
 }
 
@@ -359,7 +398,7 @@ export async function aiImage(prompt, { image, signal } = {}) {
   const res = await geminiFetch("image", cat.image, (m) => ({
     url: `${GEMINI_API}/models/${encodeURIComponent(m)}:generateContent`,
     body: { contents: [{ role: "user", parts }], generationConfig: { responseModalities: ["TEXT", "IMAGE"] } },
-  }), signal);
+  }), signal, { timeoutMs: 90000 });
   const json = await res.json();
   const part = json.candidates?.[0]?.content?.parts?.find((p) => p.inlineData && /^image\//.test(p.inlineData.mimeType || ""));
   if (!part) throw new AIError(json.promptFeedback?.blockReason ? "refused" : "empty");

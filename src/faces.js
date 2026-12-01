@@ -2,6 +2,8 @@
 // Gerados uma vez com o Gemini (com a chave do próprio usuário) e guardados no aparelho (IndexedDB).
 // Cada professor tem 3 fotos da mesma pessoa: boca fechada, falando e sorrindo.
 // Alternar entre "fechada" e "falando" enquanto o áudio toca dá o efeito de fala.
+// Sem as fotos extras (ex.: plano gratuito sem cota de imagens), basta saber onde fica a boca
+// (a pessoa toca nela uma vez): o queixo da foto desce e sobe enquanto o professor fala.
 import { aiImage } from "./ai.js";
 
 const DB = "inglesei-rostos", STORE = "rostos";
@@ -42,7 +44,7 @@ export async function loadFaces() {
 export const faceSet = (id) => faces.get(id) || null;
 export const hasFace = (id) => faces.has(id);
 
-async function saveFace(id, set) {
+export async function saveFace(id, set) {
   faces.set(id, set);
   const d = await db();
   if (!d) return;
@@ -109,12 +111,32 @@ export async function createFace(id, { look, base, onStep, signal } = {}) {
   return set;
 }
 
+/** Lê uma foto escolhida pelo usuário e devolve um quadrado de 384 px (JPEG). */
+export function photoFromFile(file) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const side = Math.min(img.width, img.height);
+      const c = document.createElement("canvas");
+      c.width = c.height = 384;
+      c.getContext("2d").drawImage(img, (img.width - side) / 2, (img.height - side) / 3, side, side, 0, 0, 384, 384);
+      URL.revokeObjectURL(img.src);
+      resolve(c.toDataURL("image/jpeg", 0.86));
+    };
+    img.onerror = () => reject(new Error("imagem inválida"));
+    img.src = URL.createObjectURL(file);
+  });
+}
+
 /** HTML do rosto realista. Classes no elemento pai: "talking" (fala), "smiling", "listening", "thinking". */
 export function realFaceHTML(set, size, name) {
   const alt = (name || "Professor").replace(/"/g, "");
-  return `<div class="real-face${set.talk ? " has-talk" : ""}" style="width:${size}px;height:${size}px">`
+  const jaw = !set.talk && set.mouth;
+  const pos = jaw ? `--mx:${(set.mouth.x * 100).toFixed(1)}%;--my:${(set.mouth.y * 100).toFixed(1)}%;` : "";
+  return `<div class="real-face${set.talk ? " has-talk" : ""}${jaw ? " has-jaw" : ""}" style="width:${size}px;height:${size}px;${pos}">`
     + `<img class="rf-base" src="${set.base}" alt="${alt}">`
     + (set.talk ? `<img class="rf-talk" src="${set.talk}" alt="" aria-hidden="true">` : "")
+    + (jaw ? `<span class="rf-cavity" aria-hidden="true"></span><span class="rf-jaw" aria-hidden="true"><img src="${set.base}" alt=""></span>` : "")
     + (set.smile ? `<img class="rf-smile" src="${set.smile}" alt="" aria-hidden="true">` : "")
     + `<span class="ring"></span></div>`;
 }

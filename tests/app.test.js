@@ -216,9 +216,9 @@ test("Gemini: conversa funciona com a chave gratuita", async () => {
   await page.fill("#conv-input", "See you tomorrow");
   await page.click("#conv-send");
   await page.waitForFunction(() => [...document.querySelectorAll(".msg.ai .bubble")].some((b) => b.textContent === "Awesome, see you there!"));
-  const r = geminiRequests[0];
+  const r = geminiRequests.find((x) => x.url.includes("streamGenerateContent"));
   assert.equal(r.headers["x-goog-api-key"], "AIza-test");
-  assert.match(r.url, /gemini-2\.5-flash:streamGenerateContent\?alt=sse/);
+  assert.match(r.url, /gemini-flash-latest:streamGenerateContent\?alt=sse/);
   assert.equal(r.body.contents[0].role, "user");
   assert.equal(r.body.contents[1].role, "model");
   assert.ok(await page.isVisible(".msg.me .feedback.perfect"));
@@ -391,7 +391,8 @@ test("Gemini: se o modelo sair do ar, o app escolhe outro sozinho", async () => 
   await go("inicio"); await setGeminiKey({ geminiModel: "gemini-1.0-velho" });
   geminiOverride = (url) => {
     if (url.includes("gemini-1.0-velho")) return { status: 404, json: { error: { code: 404, message: "models/gemini-1.0-velho is not found" } } };
-    if (/\/models\?/.test(url)) return { json: MODEL_LIST };
+    // sem modelo econômico na lista: a conversa usa o modelo principal (que saiu do ar)
+    if (/\/models\?/.test(url)) return { json: { models: MODEL_LIST.models.filter((m) => !m.name.endsWith("lite")) } };
     if (url.includes("gemini-9.0-flash:streamGenerateContent")) return { sse: "FEEDBACK: Perfeito!\n===\nNice to meet you!" };
     return null;
   };
@@ -405,13 +406,13 @@ test("Gemini: se o modelo sair do ar, o app escolhe outro sozinho", async () => 
 });
 
 test("Gemini 2.5 Flash: respostas rápidas sem o modo de raciocínio", async () => {
-  await go("inicio"); await setGeminiKey();
+  await go("inicio"); await setGeminiKey({ geminiModel: "gemini-2.5-flash" });
   claudeReply = () => "FEEDBACK: Perfeito!\n===\nCool!";
   await go("conversa");
   await page.fill("#conv-input", "Hi");
   await page.click("#conv-send");
   await page.waitForFunction(() => [...document.querySelectorAll(".msg.ai .bubble")].some((b) => b.textContent === "Cool!"));
-  assert.deepEqual(geminiRequests[0].body.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+  assert.deepEqual(geminiRequests.find((x) => x.url.includes("streamGenerateContent")).body.generationConfig.thinkingConfig, { thinkingBudget: 0 });
 });
 
 test("rosto realista: o Gemini cria 3 fotos e o rosto aparece na chamada", async () => {
@@ -426,15 +427,14 @@ test("rosto realista: o Gemini cria 3 fotos e o rosto aparece na chamada", async
     return null;
   };
   await go("professores");
-  await page.click("text=✨ Criar rosto realista de Liz");
-  await page.waitForSelector(".real-preview figure:nth-child(3)", { timeout: 10000 });
+  await page.click("text=✨ Criar com a IA do Gemini");
+  await page.waitForSelector(".tutor-card[aria-pressed=true] .real-face.has-talk", { timeout: 10000 });
   assert.equal(prompts.length, 3);
   assert.match(prompts[0].text, /Photorealistic/);
   assert.match(prompts[0].text, /New York/);
   assert.equal(prompts[0].withImage, false);
   assert.ok(prompts[1].withImage && /speaking/.test(prompts[1].text), "a boca falando é feita a partir da 1ª foto");
   assert.ok(prompts[2].withImage && /smile/.test(prompts[2].text));
-  assert.ok(await page.isVisible(".tutor-card[aria-pressed=true] .real-face"));
   // o rosto continua lá depois de reabrir o app
   await go("chamada");
   assert.ok(await page.isVisible(".call-setup-face .real-face.has-talk"));
@@ -448,9 +448,9 @@ test("rosto realista: sem cota de imagens, explica como fazer de graça", async 
     return null;
   };
   await go("professores");
-  await page.click("text=✨ Criar rosto realista de Liz");
-  await page.waitForSelector("text=não tem acesso à criação de imagens");
-  assert.ok(await page.isVisible("text=Não funcionou? Faça o rosto de graça no app do Gemini"));
+  await page.click("text=✨ Criar com a IA do Gemini");
+  await page.waitForSelector("text=não deixa criar imagens pela chave");
+  assert.ok(await page.isVisible("text=Copiar pedido"), "mostra o passo a passo para fazer a foto de graça");
 });
 
 test("chamada: espera você terminar a frase mesmo com pausa, e o professor repete", async () => {
@@ -485,4 +485,41 @@ test("chamada: espera você terminar a frase mesmo com pausa, e o professor repe
   await page.click("text=🤔 Não entendi");
   await page.waitForFunction(() => document.querySelector(".call-cap-me")?.textContent.startsWith("Sorry, I didn't understand"));
   await page.click(".call-btn.end");
+});
+
+test("Gemini: modelo sobrecarregado (503) → usa o modelo econômico e responde", async () => {
+  await go("inicio"); await setGeminiKey();
+  geminiOverride = (url) => {
+    if (/\/models\?/.test(url)) return { json: { models: [
+      { name: "models/gemini-flash-latest", supportedGenerationMethods: ["generateContent"] },
+      { name: "models/gemini-flash-lite-latest", supportedGenerationMethods: ["generateContent"] }] } };
+    if (url.includes("gemini-flash-lite-latest")) return { status: 503, json: { error: { code: 503, message: "This model is currently experiencing high demand." } } };
+    if (url.includes("gemini-flash-latest:streamGenerateContent")) return { sse: "FEEDBACK: Use **went** (passado de *go*).\n===\nWhich beach?" };
+    return null;
+  };
+  await go("conversa");
+  await page.fill("#conv-input", "I go to the beach yesterday");
+  await page.click("#conv-send");
+  await page.waitForFunction(() => [...document.querySelectorAll(".msg.ai .bubble")].some((b) => b.textContent === "Which beach?"));
+  // conversa usa primeiro o modelo econômico (rápido), com pouco raciocínio
+  const lite = geminiRequests.find((r) => r.url.includes("gemini-flash-lite-latest"));
+  assert.deepEqual(lite.body.generationConfig.thinkingConfig, { thinkingLevel: "low" });
+  // a correção aparece com negrito, sem os asteriscos
+  assert.equal(await page.textContent(".msg.me .feedback b"), "went");
+  assert.doesNotMatch(await page.textContent(".msg.me .feedback"), /\*/);
+});
+
+test("rosto realista com foto: enviar a foto, tocar na boca e ela fala na chamada", async () => {
+  await go("inicio"); await setClaudeKey();
+  await go("professores");
+  await page.setInputFiles("#real-file", { name: "liz.png", mimeType: "image/png", buffer: Buffer.from(TINY_PNG, "base64") });
+  await page.waitForSelector(".mouth-pick");
+  const box = await page.locator(".mouth-pick").boundingBox();
+  await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.7);
+  await page.click("text=Confirmar");
+  await page.waitForSelector(".tutor-card[aria-pressed=true] .real-face.has-jaw");
+  const pos = await page.getAttribute(".tutor-card[aria-pressed=true] .real-face", "style");
+  assert.match(pos, /--mx:(49\.9|50\.\d)%;--my:(69\.9|70\.\d)%/);
+  await go("chamada");
+  assert.ok(await page.isVisible(".call-setup-face .real-face.has-jaw"));
 });
