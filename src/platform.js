@@ -108,6 +108,56 @@ export async function listen({ lang = "en-US", onPartial, onEnd }) {
   return { stop: () => { try { rec.stop(); } catch { /* nada */ } } };
 }
 
+/**
+ * Escuta uma fala inteira, mesmo com pausas: o reconhecimento do celular para sozinho
+ * depois de ~1 s de silêncio, então ele é religado e o texto vai sendo juntado.
+ * Termina quando a pessoa fica `pauseMs` em silêncio depois de falar, quando stop() é
+ * chamado (botão "Terminei") ou quando ninguém fala por `idleMs`.
+ * onEnd(textoFinal, erro?) · Retorna { stop, cancel }.
+ */
+export async function listenTurn({ lang = "en-US", pauseMs = 2500, idleMs = 8000, maxMs = 90000, onPartial, onEnd }) {
+  const started = Date.now();
+  let committed = "", current = "", lastSpeech = 0, done = false, seg = null, timer = null;
+  const text = () => `${committed} ${current}`.replace(/\s+/g, " ").trim();
+  const finish = (err, silent) => {
+    if (done) return;
+    done = true;
+    clearInterval(timer);
+    const s = seg; seg = null;
+    if (s) s.stop();
+    if (!silent) onEnd?.(text(), err);
+  };
+  const startSegment = async () => {
+    if (done) return;
+    current = "";
+    const mine = await listen({
+      lang,
+      onPartial: (p) => { if (p && p !== current) { current = p; lastSpeech = Date.now(); onPartial?.(text()); } },
+      onEnd: (said, err) => {
+        if (said && said !== current) { current = said; lastSpeech = Date.now(); }
+        committed = text(); current = "";
+        if (done) return;
+        seg = null;
+        if (err === "not_granted" || err === "unavailable") return finish(err);
+        const now = Date.now();
+        if (committed && now - lastSpeech >= pauseMs) return finish();
+        if (!committed && now - started >= idleMs) return finish();
+        if (now - started >= maxMs) return finish();
+        setTimeout(startSegment, 120); // religa e continua ouvindo
+      },
+    });
+    if (done) mine.stop(); else seg = mine;
+  };
+  timer = setInterval(() => {
+    if (done) return;
+    const now = Date.now();
+    if (text() && lastSpeech && now - lastSpeech >= pauseMs + 300) finish();
+    else if (!text() && now - started >= idleMs + 2000) finish();
+  }, 250);
+  startSegment();
+  return { stop: () => finish(), cancel: () => finish(null, true) };
+}
+
 // ---------------- Câmera (sua imagem na chamada de vídeo) ----------------
 export async function openCamera() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return null;

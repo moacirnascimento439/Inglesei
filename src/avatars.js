@@ -1,18 +1,19 @@
 // ===== Avatares dos professores =====
 // Retratos em SVG com luz e sombra (sem imagens externas, funcionam offline).
+// `look` descreve a pessoa para criar o rosto realista com IA (src/faces.js).
 // Cada professor tem uma voz natural combinando (pacote embutido, Gemini e OpenAI).
 export const AVATARS = [
-  { id: "liz", name: "Liz", g: "f", from: "Nova York", style: "long", pack: "emma", gemini: "Kore", openai: "nova",
+  { id: "liz", look: "a friendly American woman in her late 20s from New York, light skin, long dark-brown hair, brown eyes, small gold earrings, wearing a pink top", name: "Liz", g: "f", from: "Nova York", style: "long", pack: "emma", gemini: "Kore", openai: "nova",
     skin: "#f2c7a6", shade: "#d49a78", hair: "#3b2419", hairHi: "#74482f", iris: "#6b4a2b", lip: "#c9655f", lipDark: "#a84d48", shirt: "#ff4f7b", shirtDark: "#d63a63", earrings: true },
-  { id: "sofia", name: "Sofia", g: "f", from: "Miami", style: "long2", pack: "amy", gemini: "Aoede", openai: "shimmer",
+  { id: "sofia", look: "a friendly Latina American woman in her early 30s from Miami, warm tan skin, long straight black hair, dark-brown eyes, small gold earrings, wearing a teal top", name: "Sofia", g: "f", from: "Miami", style: "long2", pack: "amy", gemini: "Aoede", openai: "shimmer",
     skin: "#dca782", shade: "#b47c57", hair: "#1d1513", hairHi: "#4e342b", iris: "#3d2817", lip: "#b95b56", lipDark: "#94433f", shirt: "#14b8a6", shirtDark: "#0d8c7f", earrings: true },
-  { id: "aisha", name: "Aisha", g: "f", from: "Atlanta", style: "curly", pack: "emma", gemini: "Leda", openai: "coral",
+  { id: "aisha", look: "a friendly Black American woman in her late 20s from Atlanta, deep brown skin, voluminous natural curly black hair, dark eyes, small gold earrings, wearing a mustard-yellow top", name: "Aisha", g: "f", from: "Atlanta", style: "curly", pack: "emma", gemini: "Leda", openai: "coral",
     skin: "#8e5b3c", shade: "#66391f", hair: "#17110f", hairHi: "#3d2c25", iris: "#2b1a10", lip: "#82423a", lipDark: "#5e2a25", shirt: "#f5b700", shirtDark: "#c99400", earrings: true },
-  { id: "mike", name: "Mike", g: "m", from: "Chicago", style: "short", pack: "ryan", gemini: "Puck", openai: "echo",
+  { id: "mike", look: "a friendly white American man in his early 30s from Chicago, fair skin, short light-brown hair, blue eyes, clean-shaven, wearing a blue crew-neck t-shirt", name: "Mike", g: "m", from: "Chicago", style: "short", pack: "ryan", gemini: "Puck", openai: "echo",
     skin: "#f3cdb1", shade: "#d3a283", hair: "#7a4f27", hairHi: "#b07a44", iris: "#3f6e8c", lip: "#c47a6e", lipDark: "#a36054", shirt: "#3b5bdb", shirtDark: "#2a44ad" },
-  { id: "james", name: "James", g: "m", from: "Houston", style: "buzz", pack: "joe", gemini: "Charon", openai: "onyx",
+  { id: "james", look: "a friendly Black American man in his mid 30s from Houston, deep brown skin, very short buzz-cut black hair, short neat beard, warm smile lines, wearing a green crew-neck t-shirt", name: "James", g: "m", from: "Houston", style: "buzz", pack: "joe", gemini: "Charon", openai: "onyx",
     skin: "#6f452f", shade: "#4c2b1b", hair: "#15100e", hairHi: "#30251f", iris: "#24160d", lip: "#5f3027", lipDark: "#45201a", shirt: "#16a34a", shirtDark: "#0f7d38", beard: true },
-  { id: "carlos", name: "Carlos", g: "m", from: "Los Angeles", style: "wavy", pack: "ryan", gemini: "Fenrir", openai: "ash",
+  { id: "carlos", look: "a friendly Mexican-American man in his early 30s from Los Angeles, light-brown skin, wavy black hair, short beard, dark-rimmed glasses, wearing a purple t-shirt", name: "Carlos", g: "m", from: "Los Angeles", style: "wavy", pack: "ryan", gemini: "Fenrir", openai: "ash",
     skin: "#c98f66", shade: "#a1694a", hair: "#1f1612", hairHi: "#4b372e", iris: "#3a2414", lip: "#a55f52", lipDark: "#844a3f", shirt: "#7c3aed", shirtDark: "#5b21b6", beard: true, glasses: true },
 ];
 

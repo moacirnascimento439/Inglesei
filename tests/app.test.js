@@ -10,7 +10,7 @@ const { chromium } = require("playwright");
 const ROOT = path.join(__dirname, "..", "www");
 const MIME = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".png": "image/png", ".woff2": "font/woff2", ".webmanifest": "application/manifest+json" };
 let server, baseURL, browser, context, page, errors, claudeRequests, geminiRequests, claudeReply;
-let openaiRequests, audioRequests, packIndex;
+let openaiRequests, audioRequests, packIndex, geminiOverride;
 
 const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": "*", "access-control-allow-methods": "POST, GET, OPTIONS" };
 // ---- Respostas simuladas ----
@@ -48,6 +48,7 @@ beforeEach(async () => {
   errors = []; claudeRequests = []; geminiRequests = []; openaiRequests = []; audioRequests = [];
   packIndex = { voices: [{ id: "emma", name: "Emma", gender: "f" }, { id: "ryan", name: "Ryan", gender: "m" }], texts: [], reminders: 6 };
   claudeReply = () => "OK";
+  geminiOverride = null;
   context = await browser.newContext({ locale: "pt-BR", viewport: { width: 1200, height: 900 } });
   // Voz simulada: cada fala "termina" em 20 ms (o Chromium sem tela não tem vozes).
   await context.addInitScript(() => {
@@ -81,6 +82,12 @@ beforeEach(async () => {
     const req = route.request();
     if (req.method() === "OPTIONS") return route.fulfill({ status: 204, headers: CORS });
     geminiRequests.push({ url: req.url(), headers: await req.allHeaders(), body: JSON.parse(req.postData() || "{}") });
+    // Teste pode responder do seu jeito: { status, json } ou { status, sse }
+    const custom = geminiOverride && geminiOverride(req.url(), JSON.parse(req.postData() || "{}"));
+    if (custom) {
+      if (custom.sse) return route.fulfill({ status: 200, headers: { "content-type": "text/event-stream", ...CORS }, body: geminiSSE(custom.sse) });
+      return route.fulfill({ status: custom.status || 200, headers: { "content-type": "application/json", ...CORS }, json: custom.json });
+    }
     if (!req.url().includes("streamGenerateContent")) {
       // Voz do Gemini: 0,1 s de silêncio em PCM 16 bits, 24 kHz, como a API devolve.
       const pcm = Buffer.alloc(4800).toString("base64");
@@ -365,4 +372,117 @@ test("chamada de vídeo: o professor fala, ouve você e responde", async () => {
   await page.click(".call-btn.end");
   await page.waitForSelector("text=Resumo da última chamada");
   assert.match(await page.textContent("#view-chamada"), /você falou 1 vez/);
+});
+
+// ---------------- Novidades: modelos do Gemini, rostos realistas e chamada mais fácil ----------------
+const TINY_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==";
+const MODEL_LIST = { models: [
+  { name: "models/gemini-9.0-flash", supportedGenerationMethods: ["generateContent", "streamGenerateContent"] },
+  { name: "models/gemini-9.0-flash-lite", supportedGenerationMethods: ["generateContent"] },
+  { name: "models/gemini-9.0-flash-preview-tts", supportedGenerationMethods: ["generateContent"] },
+  { name: "models/gemini-9.0-flash-image", supportedGenerationMethods: ["generateContent"] },
+  { name: "models/text-embedding-9", supportedGenerationMethods: ["embedContent"] },
+] };
+async function setGeminiKey(extra = {}) {
+  await page.evaluate((x) => localStorage.setItem("inglesei:settings", JSON.stringify({ provider: "gemini", geminiKey: "AIza-test", onboarded: true, ...x })), extra);
+}
+
+test("Gemini: se o modelo sair do ar, o app escolhe outro sozinho", async () => {
+  await go("inicio"); await setGeminiKey({ geminiModel: "gemini-1.0-velho" });
+  geminiOverride = (url) => {
+    if (url.includes("gemini-1.0-velho")) return { status: 404, json: { error: { code: 404, message: "models/gemini-1.0-velho is not found" } } };
+    if (/\/models\?/.test(url)) return { json: MODEL_LIST };
+    if (url.includes("gemini-9.0-flash:streamGenerateContent")) return { sse: "FEEDBACK: Perfeito!\n===\nNice to meet you!" };
+    return null;
+  };
+  await go("conversa");
+  await page.fill("#conv-input", "Nice to meet you");
+  await page.click("#conv-send");
+  await page.waitForFunction(() => [...document.querySelectorAll(".msg.ai .bubble")].some((b) => b.textContent === "Nice to meet you!"));
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("inglesei:settings")).geminiModel);
+  assert.equal(saved, "gemini-9.0-flash");
+  assert.ok(geminiRequests.some((r) => /\/models\?pageSize/.test(r.url)), "pediu a lista de modelos");
+});
+
+test("Gemini 2.5 Flash: respostas rápidas sem o modo de raciocínio", async () => {
+  await go("inicio"); await setGeminiKey();
+  claudeReply = () => "FEEDBACK: Perfeito!\n===\nCool!";
+  await go("conversa");
+  await page.fill("#conv-input", "Hi");
+  await page.click("#conv-send");
+  await page.waitForFunction(() => [...document.querySelectorAll(".msg.ai .bubble")].some((b) => b.textContent === "Cool!"));
+  assert.deepEqual(geminiRequests[0].body.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+});
+
+test("rosto realista: o Gemini cria 3 fotos e o rosto aparece na chamada", async () => {
+  await go("inicio"); await setGeminiKey();
+  const prompts = [];
+  geminiOverride = (url, body) => {
+    if (/\/models\?/.test(url)) return { json: MODEL_LIST };
+    if (url.includes("gemini-9.0-flash-image:generateContent")) {
+      prompts.push({ text: body.contents[0].parts[0].text, withImage: !!body.contents[0].parts[1] });
+      return { json: { candidates: [{ content: { parts: [{ text: "here" }, { inlineData: { mimeType: "image/png", data: TINY_PNG } }] } }] } };
+    }
+    return null;
+  };
+  await go("professores");
+  await page.click("text=✨ Criar rosto realista de Liz");
+  await page.waitForSelector(".real-preview figure:nth-child(3)", { timeout: 10000 });
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[0].text, /Photorealistic/);
+  assert.match(prompts[0].text, /New York/);
+  assert.equal(prompts[0].withImage, false);
+  assert.ok(prompts[1].withImage && /speaking/.test(prompts[1].text), "a boca falando é feita a partir da 1ª foto");
+  assert.ok(prompts[2].withImage && /smile/.test(prompts[2].text));
+  assert.ok(await page.isVisible(".tutor-card[aria-pressed=true] .real-face"));
+  // o rosto continua lá depois de reabrir o app
+  await go("chamada");
+  assert.ok(await page.isVisible(".call-setup-face .real-face.has-talk"));
+});
+
+test("rosto realista: sem cota de imagens, explica como fazer de graça", async () => {
+  await go("inicio"); await setGeminiKey();
+  geminiOverride = (url) => {
+    if (/\/models\?/.test(url)) return { json: MODEL_LIST };
+    if (url.includes("image:generateContent")) return { status: 429, json: { error: { code: 429, message: "Quota exceeded for metric: generate_content_free_tier_requests, limit: 0, model: gemini-9.0-flash-image" } } };
+    return null;
+  };
+  await go("professores");
+  await page.click("text=✨ Criar rosto realista de Liz");
+  await page.waitForSelector("text=não tem acesso à criação de imagens");
+  assert.ok(await page.isVisible("text=Não funcionou? Faça o rosto de graça no app do Gemini"));
+});
+
+test("chamada: espera você terminar a frase mesmo com pausa, e o professor repete", async () => {
+  await page.addInitScript(() => {
+    // Microfone simulado: a frase chega em 2 pedaços (o celular para de ouvir na pausa).
+    const parts = ["I like", "playing soccer"];
+    window.__mic = 0;
+    window.SpeechRecognition = window.webkitSpeechRecognition = class {
+      start() {
+        setTimeout(() => {
+          const said = parts[window.__mic++];
+          if (said) { const r = [{ transcript: said }]; r.isFinal = true; this.onresult && this.onresult({ results: [r] }); }
+          this.onend && this.onend();
+        }, 60);
+      }
+      stop() {}
+    };
+  });
+  await go("inicio"); await setClaudeKey();
+  await page.evaluate(() => { const s = JSON.parse(localStorage.getItem("inglesei:settings")); s.pause = "curta"; localStorage.setItem("inglesei:settings", JSON.stringify(s)); });
+  claudeReply = () => "FEEDBACK: Perfeito!\n===\nSoccer is great! Do you play on weekends?";
+  await go("chamada");
+  await page.click("text=📞 Iniciar chamada");
+  await page.waitForFunction(() => document.querySelector(".call-cap-ai")?.textContent.startsWith("Soccer is great"), null, { timeout: 10000 });
+  assert.equal(claudeRequests.at(-1).body.messages.at(-1).content, "I like playing soccer");
+  assert.ok(await page.isVisible(".call-fb.perfect"));
+  // Repetir: fala a última frase de novo
+  const before = await page.evaluate(() => window.__spoken.filter((x) => x.text.startsWith("Soccer is great")).length);
+  await page.click("text=🔁 Repetir");
+  await page.waitForFunction((n) => window.__spoken.filter((x) => x.text.startsWith("Soccer is great")).length > n, before);
+  // Não entendi: pede para a IA falar mais simples
+  await page.click("text=🤔 Não entendi");
+  await page.waitForFunction(() => document.querySelector(".call-cap-me")?.textContent.startsWith("Sorry, I didn't understand"));
+  await page.click(".call-btn.end");
 });

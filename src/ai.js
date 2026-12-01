@@ -27,10 +27,11 @@ export function aiErrorText(e) {
     no_key: "Configure a IA em Ajustes para usar este recurso.",
     auth: "A chave de API foi recusada. Confira se você colou a chave certa em Ajustes.",
     permission: "Sua chave não tem permissão para este modelo. Escolha outro modelo em Ajustes.",
-    rate_limited: "Muitas solicitações seguidas (ou limite da sua conta atingido). Espere um pouco e tente de novo.",
+    rate_limited: "Limite de uso atingido. No Gemini gratuito há um limite por minuto e outro por dia: espere 1 minuto e tente de novo.",
     offline: "Sem conexão com a internet. Verifique sua rede e tente de novo.",
     refused: "A IA não respondeu a esse pedido. Tente reformular.",
-    not_found: "Modelo não encontrado. Confira o nome do modelo em Ajustes.",
+    not_found: "Modelo não encontrado. Toque em Salvar e testar, em Ajustes, para o app escolher um modelo que funcione.",
+    no_quota: "Sua chave não tem acesso a este recurso no plano gratuito do Gemini.",
     bad_json: "A resposta veio num formato inesperado. Tente de novo.",
     empty: "A IA não gerou resposta. Tente pedir de outro jeito.",
   };
@@ -104,31 +105,114 @@ async function claudeText({ system, messages, effort, maxTokens, onText, signal 
 }
 
 // ---------------- Gemini (API REST do Google, tem faixa gratuita) ----------------
+const GEMINI_API = "https://generativelanguage.googleapis.com/v1beta";
+const gemHeaders = () => ({ "Content-Type": "application/json", "x-goog-api-key": config.geminiKey.trim() });
+/** Avisa o app quando o modelo do Gemini é trocado sozinho (o modelo antigo saiu do ar). */
+let onModelChange = null;
+export function setModelChangeHandler(fn) { onModelChange = fn; }
+
+async function gemError(res) {
+  let detail = "";
+  try { detail = (await res.json()).error?.message || ""; } catch { /* sem corpo */ }
+  if (res.status === 400 && /api key/i.test(detail)) return new AIError("auth", detail);
+  if (res.status === 401 || res.status === 403) return new AIError(/quota|billing|free tier|limit: 0/i.test(detail) ? "no_quota" : "auth", detail);
+  if (res.status === 404) return new AIError("not_found", detail);
+  if (res.status === 429) return new AIError(/limit: 0\b/.test(detail) ? "no_quota" : "rate_limited", detail);
+  if (res.status === 400) return new AIError(/limit: 0\b|billing/i.test(detail) ? "no_quota" : "bad_request", detail);
+  return new AIError("server", detail);
+}
+
+// ----- Lista dos modelos que a chave pode usar (os nomes mudam com o tempo) -----
+const CAT_KEY = "inglesei:gemini-models";
+let catalog = null;
+const version = (id) => Number((id.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1] || 0);
+const isPreview = (id) => /preview|exp/.test(id);
+function best(list, prefer) {
+  return list.slice().sort((a, b) => {
+    const pa = prefer(a), pb = prefer(b);
+    if (pa !== pb) return pb - pa;
+    if (version(a) !== version(b)) return version(b) - version(a);
+    return Number(isPreview(a)) - Number(isPreview(b));
+  })[0] || null;
+}
+/** Escolhe os melhores modelos para texto, texto econômico, voz e imagem. */
+export function pickGeminiModels(ids) {
+  const gen = ids.filter((id) => /^gemini-/.test(id) && !/embedding|live|native-audio|computer|robotics|learnlm|gemma|aqa/.test(id));
+  const textish = gen.filter((id) => !/tts|image|audio/.test(id));
+  const flash = textish.filter((id) => /flash/.test(id) && !/lite/.test(id));
+  const lite = textish.filter((id) => /flash-lite/.test(id));
+  return {
+    text: flash.includes("gemini-flash-latest") ? "gemini-flash-latest" : best(flash, () => 0) || best(textish, (id) => (/pro/.test(id) ? 0 : 1)),
+    lite: lite.includes("gemini-flash-lite-latest") ? "gemini-flash-lite-latest" : best(lite, () => 0),
+    tts: best(gen.filter((id) => /tts/.test(id)), (id) => (/flash/.test(id) ? 1 : 0)),
+    image: best(gen.filter((id) => /image/.test(id) && !/imagen/.test(id)), (id) => (/flash/.test(id) ? 1 : 0)),
+  };
+}
+/** Pergunta ao Google quais modelos a chave pode usar. Guarda o resultado por 1 dia. */
+export async function geminiCatalog(force = false) {
+  if (!force && catalog) return catalog;
+  if (!force) {
+    try {
+      const saved = JSON.parse(localStorage.getItem(CAT_KEY) || "null");
+      if (saved && saved.key === config.geminiKey.trim().slice(-6) && Date.now() - saved.at < 864e5) return (catalog = saved.models);
+    } catch { /* sem cache */ }
+  }
+  const ids = [];
+  let page = "";
+  for (let i = 0; i < 5; i++) {
+    let res;
+    try { res = await fetch(`${GEMINI_API}/models?pageSize=1000${page ? `&pageToken=${encodeURIComponent(page)}` : ""}`, { headers: gemHeaders() }); }
+    catch { throw new AIError("offline"); }
+    if (!res.ok) throw await gemError(res);
+    const data = await res.json();
+    for (const m of data.models || []) {
+      if ((m.supportedGenerationMethods || []).includes("generateContent")) ids.push(String(m.name).replace(/^models\//, ""));
+    }
+    page = data.nextPageToken;
+    if (!page) break;
+  }
+  catalog = pickGeminiModels(ids);
+  try { localStorage.setItem(CAT_KEY, JSON.stringify({ key: config.geminiKey.trim().slice(-6), at: Date.now(), models: catalog })); } catch { /* nada */ }
+  return catalog;
+}
+
+/** Faz um pedido ao Gemini e, se o modelo sumiu ou o limite gratuito acabou, tenta outro modelo uma vez. */
+async function geminiFetch(kind, model, makeReq, signal) {
+  const call = async (m) => {
+    const { url, body } = makeReq(m);
+    try { return await fetch(url, { method: "POST", headers: gemHeaders(), body: JSON.stringify(body), signal }); }
+    catch { if (signal && signal.aborted) throw new AIError("cancelled"); throw new AIError("offline"); }
+  };
+  let res = await call(model);
+  if (res.ok) return res;
+  const err = await gemError(res);
+  let other = null;
+  if (err.code === "not_found" || (kind === "text" && err.code === "rate_limited")) {
+    try {
+      const cat = await geminiCatalog(err.code === "not_found");
+      other = err.code === "rate_limited" ? cat.lite : cat[kind];
+    } catch { /* sem lista: mostra o erro original */ }
+  }
+  if (!other || other === model) throw err;
+  res = await call(other);
+  if (!res.ok) throw await gemError(res);
+  if (err.code === "not_found") onModelChange?.(kind, other);
+  return res;
+}
+
+// Respostas rápidas: no Gemini 2.5 Flash o "raciocínio" pode ser desligado (thinkingBudget 0).
+const noThinking = (model) => (/2\.5-flash/.test(model) ? { thinkingConfig: { thinkingBudget: 0 } } : {});
+
 async function geminiText({ system, messages, maxTokens, onText, signal }) {
   const model = (config.geminiModel || GEMINI_DEFAULT_MODEL).trim();
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
-  const body = {
-    systemInstruction: { parts: [{ text: system }] },
-    contents: messages.map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })),
-    generationConfig: { maxOutputTokens: Math.max(maxTokens, 8192) },
-  };
-  let res;
-  try {
-    res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": config.geminiKey.trim() }, body: JSON.stringify(body), signal });
-  } catch (e) {
-    if (signal && signal.aborted) throw new AIError("cancelled");
-    throw new AIError("offline");
-  }
-  if (!res.ok) {
-    let detail = "";
-    try { detail = (await res.json()).error?.message || ""; } catch { /* sem corpo */ }
-    if (res.status === 400 && /api key/i.test(detail)) throw new AIError("auth");
-    if (res.status === 401 || res.status === 403) throw new AIError("auth");
-    if (res.status === 404) throw new AIError("not_found");
-    if (res.status === 429) throw new AIError("rate_limited");
-    if (res.status === 400) throw new AIError("bad_request", detail);
-    throw new AIError("server", detail);
-  }
+  const res = await geminiFetch("text", model, (m) => ({
+    url: `${GEMINI_API}/models/${encodeURIComponent(m)}:streamGenerateContent?alt=sse`,
+    body: {
+      systemInstruction: { parts: [{ text: system }] },
+      contents: messages.map((x) => ({ role: x.role === "assistant" ? "model" : "user", parts: [{ text: x.content }] })),
+      generationConfig: { maxOutputTokens: Math.max(maxTokens, 8192), ...noThinking(m) },
+    },
+  }), signal);
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = "", full = "", blocked = false;
@@ -159,6 +243,8 @@ async function geminiText({ system, messages, maxTokens, onText, signal }) {
 
 /** Teste rápido da chave em Ajustes. */
 export async function testAI() {
+  // No Gemini, atualiza a lista de modelos da chave (os nomes mudam com o tempo).
+  if (config.provider === "gemini" && aiReady()) { catalog = null; try { await geminiCatalog(true); } catch (e) { if (e.code === "auth" || e.code === "offline") throw e; } }
   const t = await aiText({ system: "You are a connection test. Reply with exactly: OK", messages: [{ role: "user", content: "Say OK" }], maxTokens: 1000, effort: "low" });
   return t.trim();
 }
@@ -220,15 +306,13 @@ export async function aiSpeech(text, { provider, voice, lang = "en-US", signal }
   let res;
   try {
     if (provider === "gemini") {
-      const model = (config.geminiTtsModel || GEMINI_TTS_DEFAULT).trim();
-      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-        method: "POST", signal,
-        headers: { "Content-Type": "application/json", "x-goog-api-key": config.geminiKey.trim() },
-        body: JSON.stringify({
+      res = await geminiFetch("tts", (config.geminiTtsModel || GEMINI_TTS_DEFAULT).trim(), (m) => ({
+        url: `${GEMINI_API}/models/${encodeURIComponent(m)}:generateContent`,
+        body: {
           contents: [{ parts: [{ text }] }],
           generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice || "Kore" } } } },
-        }),
-      });
+        },
+      }), signal);
     } else {
       res = await fetch("https://api.openai.com/v1/audio/speech", {
         method: "POST", signal,
@@ -241,7 +325,8 @@ export async function aiSpeech(text, { provider, voice, lang = "en-US", signal }
         }),
       });
     }
-  } catch {
+  } catch (e) {
+    if (e instanceof AIError) throw e;
     if (signal && signal.aborted) throw new AIError("cancelled");
     throw new AIError("offline");
   }
@@ -256,3 +341,28 @@ export async function aiSpeech(text, { provider, voice, lang = "en-US", signal }
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return pcmToWav(bytes, rate);
 }
+
+// ===================== Imagens (rostos realistas dos professores) =====================
+/**
+ * Cria ou edita uma imagem com o Gemini. image = foto de referência (data URL) para editar.
+ * Devolve uma data URL (image/png ou image/jpeg).
+ */
+export async function aiImage(prompt, { image, signal } = {}) {
+  if (!config.geminiKey.trim()) throw new AIError("no_key");
+  const cat = await geminiCatalog();
+  if (!cat.image) throw new AIError("no_quota");
+  const parts = [{ text: prompt }];
+  if (image) {
+    const [, mime, data] = image.match(/^data:([^;]+);base64,(.*)$/) || [];
+    if (data) parts.push({ inlineData: { mimeType: mime, data } });
+  }
+  const res = await geminiFetch("image", cat.image, (m) => ({
+    url: `${GEMINI_API}/models/${encodeURIComponent(m)}:generateContent`,
+    body: { contents: [{ role: "user", parts }], generationConfig: { responseModalities: ["TEXT", "IMAGE"] } },
+  }), signal);
+  const json = await res.json();
+  const part = json.candidates?.[0]?.content?.parts?.find((p) => p.inlineData && /^image\//.test(p.inlineData.mimeType || ""));
+  if (!part) throw new AIError(json.promptFeedback?.blockReason ? "refused" : "empty");
+  return `data:${part.inlineData.mimeType};base64,${part.inlineData.data}`;
+}
+export const geminiReady = () => !!config.geminiKey.trim();
